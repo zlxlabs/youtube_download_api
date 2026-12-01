@@ -516,7 +516,7 @@ class TestPrecheckSkipped:
         """
         from src.db.models import FileRecord, FileType
 
-        video_id = "cachehit0001"
+        video_id = "cachehit001"
         await test_db.get_or_create_video_resource(video_id)
 
         audio_dir = test_settings.audio_dir
@@ -579,7 +579,7 @@ class TestActiveTaskDedupCoverage:
         活跃任务只请求了音频，新请求需要字幕：不应复用（否则永远等不到字幕产出），
         应该照常创建一个新任务。
         """
-        video_id = "deduptest001"
+        video_id = "deduptst001"
         await test_db.get_or_create_video_resource(video_id)
 
         existing_task = Task(
@@ -608,7 +608,7 @@ class TestActiveTaskDedupCoverage:
         self, test_db: Database, service: TaskService
     ) -> None:
         """活跃任务同时覆盖音频+字幕，新请求只要音频：应直接复用该活跃任务。"""
-        video_id = "deduptest002"
+        video_id = "deduptst002"
         await test_db.get_or_create_video_resource(video_id)
 
         existing_task = Task(
@@ -636,7 +636,7 @@ class TestActiveTaskDedupCoverage:
         self, test_db: Database, service: TaskService
     ) -> None:
         """请求需求与活跃任务完全一致：应复用。"""
-        video_id = "deduptest003"
+        video_id = "deduptst003"
         await test_db.get_or_create_video_resource(video_id)
 
         existing_task = Task(
@@ -664,7 +664,7 @@ class TestActiveTaskDedupCoverage:
         self, test_db: Database, service: TaskService
     ) -> None:
         """活跃任务只请求了字幕，新请求需要音频：不应复用，应创建新任务。"""
-        video_id = "deduptest004"
+        video_id = "deduptst004"
         await test_db.get_or_create_video_resource(video_id)
 
         existing_task = Task(
@@ -699,7 +699,7 @@ class TestActiveTaskDedupCoverage:
         进而重复创建一个新的 audio 任务。应遍历全部活跃任务，命中覆盖的那条
         （即使不是最新的）就应该被复用，不创建新任务。
         """
-        video_id = "deduptest005"
+        video_id = "deduptst005"
         await test_db.get_or_create_video_resource(video_id)
 
         older_audio_task = Task(
@@ -753,7 +753,7 @@ class TestActiveTaskDedupCoverage:
         """
         from src.db.models import FileRecord, FileType
 
-        video_id = "deduptest006"
+        video_id = "deduptst006"
         await test_db.get_or_create_video_resource(video_id)
 
         # 音频已文件级缓存命中
@@ -812,7 +812,7 @@ class TestActiveTaskDedupCoverage:
         """
         from src.db.models import FileRecord, FileType
 
-        video_id = "deduptest007"
+        video_id = "deduptst007"
         await test_db.get_or_create_video_resource(video_id)
 
         audio_dir = test_settings.audio_dir
@@ -905,7 +905,7 @@ class TestTranscriptFallbackHasNativeTranscriptSemantics:
         测试 C：has_native_transcript=None（未探测）+ 音频已缓存 + 请求字幕
         -> 不应触发音频兜底，应正常创建下载任务，等待 worker 真实探测字幕。
         """
-        video_id = "transcriptc01"
+        video_id = "transcrpc01"
         # get_or_create_video_resource 默认创建 has_native_transcript=None 的记录
         await test_db.get_or_create_video_resource(video_id)
         await self._create_cached_audio(test_db, test_settings, video_id)
@@ -930,7 +930,7 @@ class TestTranscriptFallbackHasNativeTranscriptSemantics:
         测试 D：has_native_transcript=False + 音频已缓存 + 请求字幕
         -> 不再走负缓存捷径，应创建下载任务重新探测字幕。
         """
-        video_id = "transcriptd01"
+        video_id = "transcrpd01"
         await test_db.get_or_create_video_resource(video_id)
         await test_db.update_video_resource(video_id, has_native_transcript=False)
         await self._create_cached_audio(test_db, test_settings, video_id)
@@ -1035,7 +1035,7 @@ class TestConcurrentSameVideoRequestsDeduped:
         service = TaskService(test_db, test_settings, file_service)
 
         for i in range(20):
-            video_id = f"boundedlk{i:03d}"
+            video_id = f"boundedlk{i:02d}"
             request = CreateTaskRequest(video_url=_video_url(video_id))
             response = await service.create_task(request)
             assert response.task_id is not None
@@ -1061,7 +1061,7 @@ class TestConcurrentSameVideoRequestsDeduped:
         service = TaskService(
             test_db, test_settings, file_service, downloader_manager=mock_downloader_manager
         )
-        video_ids = [f"concurrlk{i:03d}" for i in range(10)]
+        video_ids = [f"concurrlk{i:02d}" for i in range(10)]
         requests = [CreateTaskRequest(video_url=_video_url(vid)) for vid in video_ids]
 
         responses = await asyncio.gather(*(service.create_task(r) for r in requests))

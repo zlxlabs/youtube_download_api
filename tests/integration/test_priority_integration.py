@@ -108,14 +108,14 @@ async def test_priority_queue_ordering(test_db, task_service):
     """测试优先级队列的排序。"""
     # 创建不同优先级的任务
     normal_request = CreateTaskRequest(
-        video_url="https://www.youtube.com/watch?v=normal1",
+        video_url="https://www.youtube.com/watch?v=normal00001",
         priority=TaskPriority.NORMAL,
         include_audio=True,
         include_transcript=False,
     )
 
     urgent_request = CreateTaskRequest(
-        video_url="https://www.youtube.com/watch?v=urgent1",
+        video_url="https://www.youtube.com/watch?v=urgent00001",
         priority=TaskPriority.URGENT,
         include_audio=True,
         include_transcript=False,
@@ -143,7 +143,7 @@ async def test_task_restore_maintains_priority(test_db, task_service):
     """测试任务恢复时保持原有优先级。"""
     # 创建紧急任务
     request = CreateTaskRequest(
-        video_url="https://www.youtube.com/watch?v=test123",
+        video_url="https://www.youtube.com/watch?v=test0000123",
         priority=TaskPriority.URGENT,
         include_audio=True,
         include_transcript=False,
