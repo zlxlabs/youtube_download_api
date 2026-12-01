@@ -18,6 +18,7 @@ import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
 
 from src.config import Settings
+from src.core.ytdlp_error_map import map_ytdlp_error
 from src.db.models import ErrorCode, VideoInfo
 from src.services.tikhub_service import TikHubService
 from src.utils.logger import logger
@@ -976,71 +977,7 @@ class YouTubeDownloader:
 
     @staticmethod
     def _map_ytdlp_error(error: Exception) -> tuple[ErrorCode, str, Optional[int]]:
-        """
-        Map yt-dlp exception to error code, message, and HTTP status code.
-
-        标记为 staticmethod（不依赖 self）是为了让模块级函数 get_video_info() 也能
-        复用同一份分类逻辑，避免维护两份漂移的错误映射表。
-
-        Args:
-            error: yt-dlp exception.
-
-        Returns:
-            Tuple of (ErrorCode, error message, HTTP status code).
-            HTTP status code is None if not applicable.
-        """
-        error_msg = str(error).lower()
-
-        if "private video" in error_msg:
-            return ErrorCode.VIDEO_PRIVATE, "Video is private", None
-
-        # 地区限制判断必须在下面泛化的 "not available"/"video unavailable" 判断
-        # 之前。yt-dlp 真实的地区限制文案（如 "The uploader has not made this
-        # video available in your country"、"This video is not available in
-        # your country"）本身就带有 "available" 字样，如果先走泛化分支会被误判
-        # 成 VIDEO_UNAVAILABLE——这是全局终态错误码，precheck 会直接 422 拒绝，
-        # 但地区限制只是本地出口位置相关的错误，TikHub 等远端出口可能仍下得动，
-        # 与 VIDEO_REGION_BLOCKED 的 fail-open 语义直接矛盾（外部 review 第15轮
-        # 问题1）。这里用 "country" + ("blocked" 或 "available") 兼容新旧文案，
-        # 同时不会误伤真正的 "Video unavailable"（不含 "country"）。
-        if "country" in error_msg and (
-            "blocked" in error_msg or "available" in error_msg
-        ):
-            return ErrorCode.VIDEO_REGION_BLOCKED, "Video is blocked in this region", None
-
-        if "video unavailable" in error_msg or "not available" in error_msg:
-            return ErrorCode.VIDEO_UNAVAILABLE, "Video is unavailable", None
-
-        if "age-restricted" in error_msg or "sign in to confirm your age" in error_msg:
-            return (
-                ErrorCode.VIDEO_AGE_RESTRICTED,
-                "Video is age-restricted, cookie required",
-                None,
-            )
-
-        if "is a livestream" in error_msg or "live event" in error_msg:
-            return ErrorCode.VIDEO_LIVE_STREAM, "Live streams are not supported", None
-
-        if "premieres in" in error_msg:
-            return ErrorCode.VIDEO_LIVE_STREAM, "Video is a scheduled premiere, not yet available", None
-
-        if "http error 403" in error_msg or "forbidden" in error_msg:
-            return ErrorCode.RATE_LIMITED, "Rate limited by YouTube (HTTP 403)", 403
-
-        if "http error 429" in error_msg:
-            return ErrorCode.RATE_LIMITED, "Too many requests (HTTP 429)", 429
-
-        if (
-            "network" in error_msg
-            or "connection" in error_msg
-            or "timeout" in error_msg
-        ):
-            return ErrorCode.NETWORK_ERROR, f"Network error: {error}", None
-
-        if "po token" in error_msg or "pot" in error_msg:
-            return ErrorCode.POT_TOKEN_FAILED, "Failed to obtain PO Token", None
-
-        return ErrorCode.DOWNLOAD_FAILED, str(error), None
+        return map_ytdlp_error(error)
 
     def _create_dry_run_result(self, output_dir: Path) -> DownloadResult:
         """
