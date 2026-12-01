@@ -216,12 +216,13 @@ function loadTabData(tabName) {
 // ==================== 任务队列 ====================
 async function loadQueue() {
   try {
-    const data = await apiRequest('/api/v1/tasks?limit=100');
-    const downloading = data.tasks.filter(t => t.status === 'downloading');
-    const pending = data.tasks.filter(t => t.status === 'pending');
+    const [downloading, pending] = await Promise.all([
+      apiRequest('/api/v1/tasks?status=downloading&limit=100'),
+      apiRequest('/api/v1/tasks?status=pending&limit=100'),
+    ]);
 
-    renderDownloadingTasks(downloading);
-    renderPendingTasks(pending);
+    renderDownloadingTasks(downloading.tasks);
+    renderPendingTasks(pending.tasks);
   } catch (error) {
     console.error('Failed to load queue:', error);
     showToast('加载任务队列失败: ' + error.message, 'error');
