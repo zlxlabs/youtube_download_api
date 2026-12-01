@@ -59,16 +59,29 @@ def settings(tmp_path):
         ("Private video", ErrorCode.VIDEO_PRIVATE, False, True, None, False),
         ("The uploader has not made this video available in your country",
          ErrorCode.VIDEO_REGION_BLOCKED, False, True, None, False),
+        ("This video is not available in your country",
+         ErrorCode.VIDEO_REGION_BLOCKED, False, True, None, False),
+        ("ERROR: [youtube] y21nU0J5AqY: Video unavailable. This video contains content from SME, "
+         "who has blocked it in your country on copyright grounds",
+         ErrorCode.VIDEO_REGION_BLOCKED, False, True, None, False),  # yt-dlp#11067
         ("Sign in to confirm your age", ErrorCode.VIDEO_AGE_RESTRICTED, False, True, None, False),
         ("HTTP Error 403: Forbidden", ErrorCode.RATE_LIMITED, True, True, 403, False),
+        ("HTTP Error 403", ErrorCode.RATE_LIMITED, True, True, 403, False),
         # playabilityStatus.reason == "Forbidden" is raised verbatim by the
         # youtube extractor (yt-dlp youtube/_video.py raise_no_formats(reason)).
         ("ERROR: [youtube] sample12345: Forbidden",
          ErrorCode.RATE_LIMITED, True, True, 403, False),
+        ("Forbidden", ErrorCode.RATE_LIMITED, True, True, 403, False),
         ("HTTP Error 429: Too Many Requests", ErrorCode.RATE_LIMITED, True, False, 429, False),
         ("Invalid PO Token", ErrorCode.POT_TOKEN_FAILED, True, False, None, False),
         ('Invalid po_token configuration format. Expected "CLIENT.CONTEXT+PO_TOKEN", got "web"',
          ErrorCode.POT_TOKEN_FAILED, True, False, None, False),
+        # Deliberate matcher probes, not upstream error messages.
+        ("country\nblocked", ErrorCode.VIDEO_REGION_BLOCKED, False, True, None, False),
+        ("countrywide blocked", ErrorCode.DOWNLOAD_FAILED, True, False, None, True),
+        ("country unavailable", ErrorCode.DOWNLOAD_FAILED, True, False, None, True),
+        ("unforbidden", ErrorCode.DOWNLOAD_FAILED, True, False, None, True),
+        ("Invalid xpo_tokenx", ErrorCode.DOWNLOAD_FAILED, True, False, None, True),
         ("deno is not available", ErrorCode.DOWNLOAD_FAILED, True, False, None, True),
         ("Spotify embeds are not supported", ErrorCode.DOWNLOAD_FAILED, True, False, None, True),
         ("Passing cookies as a header is a potential security risk; "

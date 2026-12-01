@@ -6,17 +6,24 @@ from src.db.models import ErrorCode
 from src.utils.logger import logger
 
 
+def _is_region_blocked(message: str) -> bool:
+    return bool(
+        re.search(r"\bcountry\b", message, re.IGNORECASE)
+        and re.search(r"\b(?:blocked|available)\b", message, re.IGNORECASE)
+    )
+
+
 # First match wins. A format failure says nothing about video availability, and
 # a specific playability reason (e.g. a geo-block) can follow "Video unavailable".
 _ERROR_RULES = tuple(
-    (re.compile(pattern, re.IGNORECASE), code, message, status)
+    (re.compile(pattern, re.IGNORECASE).search if isinstance(pattern, str) else pattern,
+     code, message, status)
     for pattern, code, message, status in (
         (r"\brequested format (?:is )?not available\b",
          ErrorCode.DOWNLOAD_FAILED, "{error}", None),
         (r"\bprivate video\b",
          ErrorCode.VIDEO_PRIVATE, "Video is private", None),
-        (r"\b(?:not made this video available|(?:video|content) "
-         r"(?:(?:is )?unavailable|is not available|is blocked)) in your country\b",
+        (_is_region_blocked,
          ErrorCode.VIDEO_REGION_BLOCKED, "Video is blocked in this region", None),
         (r"\b(?:age-restricted|sign in to confirm your age)\b",
          ErrorCode.VIDEO_AGE_RESTRICTED, "Video is age-restricted, cookie required", None),
@@ -42,8 +49,8 @@ _ERROR_RULES = tuple(
 def map_ytdlp_error(error: Exception) -> tuple[ErrorCode, str, int | None]:
     """Return the error code, message and optional HTTP status."""
     original = str(error)
-    for pattern, code, message, status in _ERROR_RULES:
-        if pattern.search(original):
+    for matches, code, message, status in _ERROR_RULES:
+        if matches(original):
             return code, message.format(error=original), status
 
     logger.warning("ytdlp_error_unclassified: {}", original[:200])
