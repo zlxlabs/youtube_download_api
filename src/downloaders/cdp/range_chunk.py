@@ -14,7 +14,25 @@ if TYPE_CHECKING:
     from curl_cffi.requests import Response
 
 
-_CONTENT_RANGE = re.compile(r"bytes ([0-9]+)-([0-9]+)/(?:[0-9]+|\*)", re.IGNORECASE)
+_CONTENT_RANGE = re.compile(r"bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)", re.IGNORECASE)
+
+
+def _decimal_gt(text: str, value: int) -> bool:
+    """按十进制文本比较大小，不把任意长度的响应头转换成整数。"""
+    bound = str(value)
+    if len(text) != len(bound):
+        return len(text) > len(bound)
+    return text > bound
+
+
+def _range_matches(match: re.Match[str], start: int, end: int) -> bool:
+    """起止位置须与请求一致；数字型完整长度须大于结束位置（RFC 9110 14.4）。"""
+    if (match[1].lstrip("0") or "0", match[2].lstrip("0") or "0") != (str(start), str(end)):
+        return False
+    total = match[3]
+    if total == "*":
+        return True
+    return _decimal_gt(total.lstrip("0") or "0", end)
 
 
 def write_range_chunk(
@@ -23,12 +41,19 @@ def write_range_chunk(
     """只在响应范围匹配时打开分片文件，并拒绝过长或过短的响应体。"""
     content_range = response.headers.get("Content-Range", "")
     match = _CONTENT_RANGE.fullmatch(content_range)
-    # 按十进制文本比较，接受前导零，不把任意长度的响应头转换成整数。
-    if response.status_code != 206 or not match or (
-        (match[1].lstrip("0") or "0", match[2].lstrip("0") or "0") != (str(start), str(end))
-    ):
+    if response.status_code != 206 or not match:
         raise DownloaderError(
             message=f"content_range_mismatch: HTTP {response.status_code} for bytes={start}-{end}",
+            error_code=ErrorCode.CDP_DOWNLOAD_FAILED,
+            downloader=downloader,
+            http_status_code=response.status_code,
+        )
+    if not _range_matches(match, start, end):
+        raise DownloaderError(
+            message=(
+                f"content_range_mismatch: Content-Range {content_range!r} "
+                f"does not cover bytes={start}-{end}"
+            ),
             error_code=ErrorCode.CDP_DOWNLOAD_FAILED,
             downloader=downloader,
             http_status_code=response.status_code,

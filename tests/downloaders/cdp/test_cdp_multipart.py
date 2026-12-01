@@ -94,7 +94,19 @@ def _partial(start, end):
     return 206, {"content-range": f"bytes {start}-{end}/{len(_SOURCE)}"}, _SOURCE[start:end + 1]
 
 
-@pytest.mark.parametrize("defect", ["ignored", "wrong-status", "wrong-start", "wrong-end", "missing", "malformed"])
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "ignored",
+        "wrong-status",
+        "wrong-start",
+        "wrong-end",
+        "missing",
+        "malformed",
+        "total-equals-end",
+        "total-less-than-end",
+    ],
+)
 def test_multipart_rejects_unmatched_range_before_writing(multipart, http, monkeypatch, defect):
     target, download = multipart
 
@@ -109,6 +121,9 @@ def test_multipart_rejects_unmatched_range_before_writing(multipart, http, monke
             "wrong-end": {"Content-Range": f"bytes {start}-{end - 1}/200"},
             "missing": {},
             "malformed": {"Content-Range": f"bytes {start}-{end}/not-a-size"},
+            # RFC 9110 14.4：数字型完整长度 <= 末字节位置时 Content-Range 无效。
+            "total-equals-end": {"Content-Range": f"bytes {start}-{end}/{end}"},
+            "total-less-than-end": {"Content-Range": f"bytes {start}-{end}/{end - 49}"},
         }[defect]
         return status, bad_header, body
 
@@ -161,6 +176,51 @@ def test_multipart_merges_matching_ranges_byte_for_byte(multipart, http):
     assert calls == {"bytes=0-99": 1, "bytes=100-199": 1}
     assert target.read_bytes() == _SOURCE
     assert list(target.parent.iterdir()) == [target]
+
+
+@pytest.mark.parametrize(
+    "content_range",
+    [
+        pytest.param(lambda start, end: f"bytes {start}-{end}/{end + 1}", id="total-after-end"),
+        pytest.param(lambda start, end: f"bytes {start}-{end}/*", id="star-total"),
+        pytest.param(lambda start, end: f"bytes {start:03d}-{end:03d}/{end + 1}", id="leading-zeros"),
+    ],
+)
+def test_multipart_accepts_valid_content_range_total(multipart, http, content_range):
+    """合法完整长度（大于末字节、星号、前导零）必须被接受并逐字节合并。"""
+    target, download = multipart
+    calls, _ = http(
+        lambda start, end: (
+            206,
+            {"Content-Range": content_range(start, end)},
+            _SOURCE[start:end + 1],
+        )
+    )
+
+    assert download() is True
+    assert calls == {"bytes=0-99": 1, "bytes=100-199": 1}
+    assert target.read_bytes() == _SOURCE
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_multipart_fails_when_server_reports_self_contradicting_total(multipart, http):
+    """服务端声明的完整长度不大于末字节时必须失败，且不产出合并产物。"""
+    target, download = multipart
+
+    def respond(start, end):
+        return 206, {"Content-Range": f"bytes {start}-{end}/{end}"}, _SOURCE[start:end + 1]
+
+    calls, responses = http(respond)
+    with pytest.raises(DownloaderError, match="content_range_mismatch") as exc_info:
+        download()
+
+    assert exc_info.value.error_code == ErrorCode.CDP_DOWNLOAD_FAILED
+    assert calls["bytes=0-99"] == 3
+    for response in responses["bytes=0-99"]:
+        response.iter_content.assert_not_called()
+        response.close.assert_called_once_with()
+    assert not target.exists()
+    assert list(target.parent.iterdir()) == []
 
 
 @pytest.mark.parametrize("size", [97, 103], ids=["short-within-old-tolerance", "long"])
