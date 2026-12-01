@@ -237,9 +237,20 @@ class TestYtdlpDownloaderFetchMetadata:
         assert exc_info.value.error_code == ErrorCode.VIDEO_LIVE_STREAM
 
     @pytest.mark.asyncio
-    async def test_network_error_still_returns_none(self, downloader: YtdlpDownloader) -> None:
-        """非内容级错误（网络问题）必须维持原有行为：吞掉异常返回 None，不抛出。"""
-        error = yt_dlp.utils.DownloadError("ERROR: unable to download: connection timeout")
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "ERROR: unable to download: connection timeout",
+            "ERROR: [youtube] xxx: Requested format is not available. "
+            "Use --list-formats for a list of available formats",
+        ],
+        ids=["network", "format"],
+    )
+    async def test_non_content_error_still_returns_none(
+        self, downloader: YtdlpDownloader, message: str
+    ) -> None:
+        """网络或格式选择失败不是内容终态，元数据探测仍允许降级。"""
+        error = yt_dlp.utils.DownloadError(message)
         with _patch_extract_info(side_effect=error):
             result = await downloader.fetch_metadata(TEST_VIDEO_URL, TEST_VIDEO_ID)
 
