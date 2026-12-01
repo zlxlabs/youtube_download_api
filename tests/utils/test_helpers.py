@@ -33,6 +33,7 @@ class TestExtractVideoId:
             # Formats using path IDs and raw IDs
             ("https://www.youtube.com/v/Abcdefg-_01", "Abcdefg-_01"),
             ("https://www.youtube.com/live/Abcdefg-_01", "Abcdefg-_01"),
+            ("https://www.youtube-nocookie.com/embed/Abcdefg-_01", "Abcdefg-_01"),
             ("Abcdefg-_01", "Abcdefg-_01"),
             # With additional parameters
             (
