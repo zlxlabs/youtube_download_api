@@ -5,7 +5,7 @@ Helper utilities and common functions.
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlsplit
 
 
 def extract_video_id(url: str) -> Optional[str]:
@@ -18,49 +18,32 @@ def extract_video_id(url: str) -> Optional[str]:
         - https://www.youtube.com/embed/VIDEO_ID
         - https://www.youtube.com/v/VIDEO_ID
         - https://www.youtube.com/shorts/VIDEO_ID
+        - https://www.youtube.com/live/VIDEO_ID
 
     Args:
         url: YouTube video URL.
 
     Returns:
-        Video ID string or None if not found.
+        Valid 11-character video ID or None if missing or invalid.
     """
     if not url:
         return None
 
-    # Standard youtube.com/watch?v= format
-    parsed = urlparse(url)
-    if parsed.hostname in ("www.youtube.com", "youtube.com", "m.youtube.com"):
-        if parsed.path == "/watch":
-            query = parse_qs(parsed.query)
-            if "v" in query:
-                return query["v"][0]
-        elif parsed.path.startswith("/embed/"):
-            return parsed.path.split("/")[2]
-        elif parsed.path.startswith("/v/"):
-            return parsed.path.split("/")[2]
-        elif parsed.path.startswith("/shorts/"):
-            return parsed.path.split("/")[2]
+    parsed = urlsplit(url)
+    youtube_host = parsed.hostname in ("www.youtube.com", "youtube.com", "m.youtube.com")
+    if youtube_host and parsed.path == "/watch":
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        candidate = query.get("v", [""])[0]
+    elif youtube_host and parsed.path.startswith(("/embed/", "/v/", "/shorts/", "/live/")):
+        candidate = parsed.path.split("/", 3)[2]
+    elif parsed.hostname == "youtu.be":
+        candidate = parsed.path.removeprefix("/").rstrip("/")
+    else:
+        # Keep the existing regex extraction for other URL formats.
+        match = re.search(r"(?:v=|/)([A-Za-z0-9_-]{11})(?:[&?/]|$)", url)
+        candidate = match.group(1) if match else url
 
-    # Short youtu.be format
-    if parsed.hostname == "youtu.be":
-        return parsed.path[1:]  # Remove leading /
-
-    # Try regex as fallback
-    patterns = [
-        r"(?:v=|/)([a-zA-Z0-9_-]{11})(?:[&?/]|$)",
-        r"^([a-zA-Z0-9_-]{11})$",
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, url)
-        if match:
-            video_id = match.group(1)
-            # Validate video ID format (11 characters, alphanumeric with - and _)
-            if re.match(r"^[a-zA-Z0-9_-]{11}$", video_id):
-                return video_id
-
-    return None
+    return candidate if re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate) else None
 
 
 def format_duration(seconds: Optional[int]) -> str:
