@@ -83,7 +83,7 @@ async def test_two_consecutive_attempts_use_disjoint_part_paths(
     async def fake_to_thread(func: Callable[..., Any], *args: Any, **kwargs: Any) -> int:
         part_file = _closure_value(func, "part_file")
         attempt_paths[current_attempt["idx"]].add(part_file)
-        part_file.write_bytes(b"x" * 1000)
+        part_file.write_bytes(bytes([current_attempt["idx"]]) * 1000)
         return 1000
 
     with patch("asyncio.to_thread", side_effect=fake_to_thread):
@@ -96,6 +96,7 @@ async def test_two_consecutive_attempts_use_disjoint_part_paths(
                 headers={"user-agent": "test-ua"},
             )
             assert ok is True
+            assert target_path.read_bytes() == bytes([i]) * 2000
 
     assert attempt_paths[0], "第一次尝试应记录到分片路径"
     assert attempt_paths[1], "第二次尝试应记录到分片路径"

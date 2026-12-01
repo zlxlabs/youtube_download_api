@@ -22,6 +22,7 @@ from typing import Any, Callable
 from unittest.mock import MagicMock, patch
 
 import pytest
+from curl_cffi import requests as curl_requests
 
 from src.db.models import ErrorCode
 from src.downloaders.cdp.audio_downloader import AudioDownloader
@@ -104,13 +105,7 @@ async def test_multipart_403_cancels_and_awaits_pending_chunk_tasks(
         if idx == fail_idx:
             await hang_started[1].wait()
             await hang_started[2].wait()
-            raise DownloaderError(
-                message=f"HTTP 403 for chunk {idx}",
-                error_code=ErrorCode.CDP_DOWNLOAD_403,
-                downloader="cdp",
-                http_status_code=403,
-                stop_fallback=True,
-            )
+            return func(*args, **kwargs)
         hang_started[idx].set()
         try:
             # 永远不会被 set 的 Event：只能通过任务取消（CancelledError）打断
@@ -128,7 +123,9 @@ async def test_multipart_403_cancels_and_awaits_pending_chunk_tasks(
         created_tasks.append(task)
         return task
 
+    response = MagicMock(status_code=403, headers=curl_requests.Headers(), text="Forbidden")
     with (
+        patch.object(curl_requests, "get", return_value=response) as get,
         patch("asyncio.to_thread", side_effect=fake_to_thread),
         patch("asyncio.create_task", side_effect=tracking_create_task),
     ):
@@ -141,6 +138,12 @@ async def test_multipart_403_cancels_and_awaits_pending_chunk_tasks(
             )
 
     assert exc_info.value.error_code == ErrorCode.CDP_DOWNLOAD_403
+    assert exc_info.value.stop_fallback is True
+    get.assert_called_once()
+    assert get.call_args.kwargs["headers"]["Range"] == "bytes=0-999"
+    response.iter_content.assert_not_called()
+    response.close.assert_called_once_with()
+    assert not target_path.exists()
 
     # 3 个分片任务都应该被创建
     assert len(created_tasks) == 3
