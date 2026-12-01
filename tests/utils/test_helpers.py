@@ -52,6 +52,14 @@ class TestExtractVideoId:
         """Test extraction from valid YouTube URLs."""
         assert extract_video_id(url) == expected
 
+    def test_watch_with_path_parameter_uses_v(self) -> None:
+        url = "https://www.youtube.com/watch;source?next=/Abcdefg-_01&v=abcdefghijk"
+        assert extract_video_id(url) == "abcdefghijk"
+
+    @pytest.mark.parametrize("query", ["v=abcdefghijk/", "next=/Abcdefg-_01&v=abcdefghijk/"])
+    def test_watch_with_path_parameter_rejects_invalid_v(self, query: str) -> None:
+        assert extract_video_id(f"https://www.youtube.com/watch;source?{query}") is None
+
     @pytest.mark.parametrize("suffix", ["/", "///", "//?si=share"])
     def test_short_url_ignores_trailing_slashes(self, suffix: str) -> None:
         assert extract_video_id(f"https://youtu.be/abcdefghijk{suffix}") == "abcdefghijk"

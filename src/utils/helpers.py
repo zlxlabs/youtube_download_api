@@ -31,7 +31,7 @@ def extract_video_id(url: str) -> Optional[str]:
 
     parsed = urlsplit(url)
     youtube_host = parsed.hostname in ("www.youtube.com", "youtube.com", "m.youtube.com")
-    if youtube_host and parsed.path == "/watch":
+    if youtube_host and parsed.path.split(";", 1)[0] == "/watch":
         query = parse_qs(parsed.query, keep_blank_values=True)
         candidate = query.get("v", [""])[0]
     elif youtube_host and parsed.path.startswith(("/embed/", "/v/", "/shorts/", "/live/")):
