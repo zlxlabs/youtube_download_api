@@ -692,6 +692,17 @@ class TestTaskStatusTransitions:
         assert result is not None
         assert result.status == TaskStatus.CANCELLED
 
+    async def test_update_status_to_delayed_ip_ban(self, test_db: Database):
+        """Update task to delayed_ip_ban status."""
+        task = make_task(video_id="vid_status_05", task_id="status_05")
+        await test_db.create_task(task)
+
+        await test_db.update_task_status("status_05", TaskStatus.DELAYED_IP_BAN)
+
+        result = await test_db.get_task("status_05")
+        assert result is not None
+        assert result.status == TaskStatus.DELAYED_IP_BAN
+
     async def test_update_task_completed_with_files(self, test_db: Database):
         """Update task as completed with file references."""
         task = make_task(video_id="vid_complete_01", task_id="complete_01")

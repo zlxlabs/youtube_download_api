@@ -51,6 +51,9 @@ def settings(tmp_path):
         ("ERROR: [youtube] fyP1j3yGOuk: This video is unavailable",
          ErrorCode.VIDEO_UNAVAILABLE, False, True, None, False),  # yt-dlp#17252
         ("Video unavailable", ErrorCode.VIDEO_UNAVAILABLE, False, True, None, False),
+        # yt-dlp youtube/_video.py 'skip': 'This video is not available.'
+        ("ERROR: [youtube] sample12345: This video is not available.",
+         ErrorCode.VIDEO_UNAVAILABLE, False, True, None, False),
         ("This video has been removed for violating YouTube's policy on hate speech.",
          ErrorCode.VIDEO_UNAVAILABLE, False, True, None, False),  # _video.py fixture
         ("Private video", ErrorCode.VIDEO_PRIVATE, False, True, None, False),
@@ -58,6 +61,10 @@ def settings(tmp_path):
          ErrorCode.VIDEO_REGION_BLOCKED, False, True, None, False),
         ("Sign in to confirm your age", ErrorCode.VIDEO_AGE_RESTRICTED, False, True, None, False),
         ("HTTP Error 403: Forbidden", ErrorCode.RATE_LIMITED, True, True, 403, False),
+        # playabilityStatus.reason == "Forbidden" is raised verbatim by the
+        # youtube extractor (yt-dlp youtube/_video.py raise_no_formats(reason)).
+        ("ERROR: [youtube] sample12345: Forbidden",
+         ErrorCode.RATE_LIMITED, True, True, 403, False),
         ("HTTP Error 429: Too Many Requests", ErrorCode.RATE_LIMITED, True, False, 429, False),
         ("Invalid PO Token", ErrorCode.POT_TOKEN_FAILED, True, False, None, False),
         ('Invalid po_token configuration format. Expected "CLIENT.CONTEXT+PO_TOKEN", got "web"',

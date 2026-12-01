@@ -24,9 +24,10 @@ _ERROR_RULES = tuple(
          ErrorCode.VIDEO_LIVE_STREAM, "Live streams are not supported", None),
         (r"\bpremieres in\b",
          ErrorCode.VIDEO_LIVE_STREAM, "Video is a scheduled premiere, not yet available", None),
-        (r"\b(?:video unavailable|this video (?:is unavailable|has been removed))\b",
+        (r"\b(?:video unavailable|this video (?:is unavailable|has been removed)"
+         r"|video is not available)\b",
          ErrorCode.VIDEO_UNAVAILABLE, "Video is unavailable", None),
-        (r"\bhttp(?: error)? 403\b",
+        (r"\bhttp(?: error)? 403\b|\bforbidden\b",
          ErrorCode.RATE_LIMITED, "Rate limited by YouTube (HTTP 403)", 403),
         (r"\bhttp(?: error)? 429\b",
          ErrorCode.RATE_LIMITED, "Too many requests (HTTP 429)", 429),
