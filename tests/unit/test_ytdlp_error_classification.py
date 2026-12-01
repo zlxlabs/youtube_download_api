@@ -60,6 +60,9 @@ def settings(tmp_path):
         ("HTTP Error 403: Forbidden", ErrorCode.RATE_LIMITED, True, True, 403, False),
         ("HTTP Error 429: Too Many Requests", ErrorCode.RATE_LIMITED, True, False, 429, False),
         ("Invalid PO Token", ErrorCode.POT_TOKEN_FAILED, True, False, None, False),
+        ('Invalid po_token configuration format. Expected "CLIENT.CONTEXT+PO_TOKEN", got "web"',
+         ErrorCode.POT_TOKEN_FAILED, True, False, None, False),
+        ("deno is not available", ErrorCode.DOWNLOAD_FAILED, True, False, None, True),
         ("Spotify embeds are not supported", ErrorCode.DOWNLOAD_FAILED, True, False, None, True),
         ("Passing cookies as a header is a potential security risk; "
          "they will be scoped to the domain of the downloaded urls. "
