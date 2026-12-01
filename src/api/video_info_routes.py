@@ -185,6 +185,7 @@ async def get_video_info(
         metadata = await downloader_manager.get_metadata(
             video_url=video_url,
             video_id=video_id,
+            raise_content_errors=True,
         )
 
         if not metadata:
