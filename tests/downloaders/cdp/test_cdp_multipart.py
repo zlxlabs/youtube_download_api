@@ -59,10 +59,10 @@ def multipart(tmp_path, monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", yield_without_delay)
     target = tmp_path / "audio.webm"
 
-    async def download():
-        return await downloader._download_with_curl_cffi_multipart(
+    def download():
+        return asyncio.run(downloader._download_with_curl_cffi_multipart(
             "https://example.test/audio", target, len(_SOURCE), {}
-        )
+        ))
 
     return target, download
 
@@ -94,9 +94,8 @@ def _partial(start, end):
     return 206, {"content-range": f"bytes {start}-{end}/{len(_SOURCE)}"}, _SOURCE[start:end + 1]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("defect", ["ignored", "wrong-status", "wrong-start", "wrong-end", "missing", "malformed"])
-async def test_multipart_rejects_unmatched_range_before_writing(multipart, http, monkeypatch, defect):
+def test_multipart_rejects_unmatched_range_before_writing(multipart, http, monkeypatch, defect):
     target, download = multipart
 
     def respond(start, end):
@@ -118,7 +117,7 @@ async def test_multipart_rejects_unmatched_range_before_writing(multipart, http,
     calls, responses = http(respond)
 
     with pytest.raises(DownloaderError, match="content_range_mismatch") as exc_info:
-        await download()
+        download()
 
     assert exc_info.value.error_code == ErrorCode.CDP_DOWNLOAD_FAILED
     assert calls["bytes=0-99"] == 3  # 持续不合规用尽既有尝试次数
@@ -130,9 +129,8 @@ async def test_multipart_rejects_unmatched_range_before_writing(multipart, http,
     assert list(target.parent.iterdir()) == []
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("extra", [-1, 1], ids=["short", "long"])
-async def test_multipart_rejects_wrong_body_size(multipart, http, extra):
+def test_multipart_rejects_wrong_body_size(multipart, http, extra):
     target, download = multipart
 
     def respond(start, end):
@@ -144,7 +142,7 @@ async def test_multipart_rejects_wrong_body_size(multipart, http, extra):
 
     calls, responses = http(respond)
     with pytest.raises(DownloaderError, match="content_range_mismatch: body length") as exc_info:
-        await download()
+        download()
 
     assert exc_info.value.error_code == ErrorCode.CDP_DOWNLOAD_FAILED
     assert calls["bytes=0-99"] == 3
@@ -155,20 +153,18 @@ async def test_multipart_rejects_wrong_body_size(multipart, http, extra):
     assert list(target.parent.iterdir()) == []
 
 
-@pytest.mark.asyncio
-async def test_multipart_merges_matching_ranges_byte_for_byte(multipart, http):
+def test_multipart_merges_matching_ranges_byte_for_byte(multipart, http):
     target, download = multipart
     calls, _ = http(_partial)
 
-    assert await download() is True
+    assert download() is True
     assert calls == {"bytes=0-99": 1, "bytes=100-199": 1}
     assert target.read_bytes() == _SOURCE
     assert list(target.parent.iterdir()) == [target]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("size", [97, 103], ids=["short-within-old-tolerance", "long"])
-async def test_multipart_discards_wrong_merged_size(multipart, http, monkeypatch, size):
+def test_multipart_discards_wrong_merged_size(multipart, http, monkeypatch, size):
     target, download = multipart
     calls, _ = http(_partial)
     real_open = Path.open
@@ -183,7 +179,7 @@ async def test_multipart_discards_wrong_merged_size(multipart, http, monkeypatch
 
     monkeypatch.setattr(Path, "open", open_for_merge)
 
-    assert await download() is False
+    assert download() is False
     assert calls == {"bytes=0-99": 1, "bytes=100-199": 1}
     warning.assert_any_call(f"[cdp] Multipart size mismatch: got {size + 100}, expected 200")
     assert not target.exists()
