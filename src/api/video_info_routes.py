@@ -186,6 +186,7 @@ async def get_video_info(
             video_url=video_url,
             video_id=video_id,
             raise_content_errors=True,
+            raise_region_blocked_on_exhaustion=True,
         )
 
         if not metadata:
