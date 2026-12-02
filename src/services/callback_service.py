@@ -67,6 +67,12 @@ class CallbackService:
         finally:
             self._in_flight_task_ids.discard(task.id)
 
+    async def send_cached_callback(self, task_id: str) -> None:
+        """Dispatch the persisted cache-hit callback after the HTTP response."""
+        task = await self.db.get_task(task_id)
+        if task is not None and task.callback_status == CallbackStatus.PENDING:
+            await self.send_callback(task)
+
     async def recover_pending_callbacks(
         self, max_age_days: int = 7, limit: int = 100
     ) -> int:

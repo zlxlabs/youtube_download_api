@@ -7,7 +7,10 @@ and missing URL scenarios.
 
 import hashlib
 import hmac
+import json
+import re
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -63,7 +66,7 @@ def mock_db() -> AsyncMock:
     """Create mock database with common return values."""
     db = AsyncMock()
     db.get_file = AsyncMock(side_effect=lambda fid: {
-        "file-audio-001": _make_file_record("file-audio-001", FileType.AUDIO),
+        "file-audio-001": _make_file_record("file-audio-001", FileType.AUDIO, quality="128"),
         "file-transcript-001": _make_file_record(
             "file-transcript-001", FileType.TRANSCRIPT, language="en"
         ),
@@ -88,6 +91,34 @@ def callback_service(mock_db: AsyncMock) -> CallbackService:
         file_service=None,
         base_url="https://api.example.com",
     )
+
+
+@pytest.mark.parametrize("task_status", [TaskStatus.COMPLETED, TaskStatus.FAILED])
+async def test_documented_webhook_wire_payload(callback_service, monkeypatch, task_status):
+    """The docs are snapshots of the JSON the real sender posts."""
+    task = _make_task()
+    heading = "任务完成"
+    if task_status == TaskStatus.FAILED:
+        heading = "任务失败"
+        task = _make_task(
+            status=task_status, audio_file_id=None, transcript_file_id=None,
+            error_code=ErrorCode.DOWNLOAD_FAILED, error_message="Network timeout", retry_count=2,
+        )
+    guide = (Path(__file__).resolve().parents[2] / "docs/guides/webhook-integration.md").read_text(
+        encoding="utf-8"
+    )
+    example = re.search(rf"^#### {heading}[^\n]*\n\n```json\n(.*?)\n```", guide, re.M | re.S)
+    assert example is not None
+    received = []
+
+    def receive(request):
+        received.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: async_client(transport=httpx.MockTransport(receive), **kw))
+    assert await callback_service.send_callback(task)
+    assert received == [json.loads(example.group(1))]
 
 
 class TestSendCallbackSuccess:

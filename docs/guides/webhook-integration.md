@@ -33,7 +33,9 @@
 
 - 任务完成（成功或部分成功）
 - 任务失败（已重试）
-- 任务取消
+- 完整缓存命中且请求带 `callback_url`：无需下载，仍生成任务 ID 并异步推送 `completed`
+
+主动取消不发送 Webhook。
 
 ### 通知方式
 
@@ -70,11 +72,13 @@ curl -X POST http://localhost:8000/api/v1/tasks \
   }'
 ```
 
+活跃任务被复用时，若尚未配置回调，系统会为该任务登记本次回调；若 URL 和签名密钥已相同，则共用该任务的一条通知。若配置不同或任务已经离开活跃状态，接口返回 HTTP 409，不会覆盖原回调或接受本次请求。
+
 ### callback_url 要求
 
 - 必须是有效的 HTTPS URL（生产环境）
 - 必须接受 POST 请求
-- 必须在 10 秒内返回 200 状态码
+- 建议在 10 秒超时内返回 2xx 状态码
 - 建议使用公网可访问的地址
 
 ### callback_secret 要求
@@ -117,140 +121,61 @@ X-Timestamp: 1702357425
 
 ### 回调数据结构
 
-#### 任务完成（成功）
+#### 任务完成
 
 ```json
 {
-  "event": "task.completed",
-  "task_id": "550e8400-e29b-41d4-a716-446655440000",
+  "task_id": "test-task-001",
   "status": "completed",
   "video_id": "dQw4w9WgXcQ",
-  "video_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-  "priority": "normal",
   "video_info": {
-    "title": "Rick Astley - Never Gonna Give You Up",
-    "author": "Rick Astley",
-    "channel_id": "UCuAXFkgsw1L7xaCfnd5JJOw",
-    "duration": 213,
-    "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
+    "title": "Test Video",
+    "author": "Test Author",
+    "channel_id": null,
+    "duration": 120,
+    "description": null,
+    "upload_date": null,
+    "view_count": null,
+    "thumbnail": null
   },
   "files": {
     "audio": {
-      "url": "/api/v1/files/abc123.m4a",
-      "size": 3456789,
+      "url": "https://api.example.com/api/v1/files/file-audio-001",
+      "size": 1024,
       "format": "m4a",
-      "bitrate": 128
+      "bitrate": 128,
+      "language": null
     },
     "transcript": {
-      "url": "/api/v1/files/def456.srt",
-      "size": 12345,
-      "format": "srt",
+      "url": "https://api.example.com/api/v1/files/file-transcript-001",
+      "size": 1024,
+      "format": "json",
+      "bitrate": null,
       "language": "en"
     }
-  },
-  "result": {
-    "has_transcript": true,
-    "audio_fallback": false,
-    "reused_audio": false,
-    "reused_transcript": false,
-    "partial_success": false
-  },
-  "cache_hit": false,
-  "request": {
-    "include_audio": true,
-    "include_transcript": true
   },
   "error": null,
-  "created_at": "2025-12-12T10:00:00Z",
-  "started_at": "2025-12-12T10:00:05Z",
-  "completed_at": "2025-12-12T10:01:30Z",
-  "expires_at": "2025-02-10T10:01:30Z"
+  "expires_at": "2025-12-31T00:00:00Z"
 }
 ```
 
-#### 任务完成（部分成功）
-
-```json
-{
-  "event": "task.completed",
-  "task_id": "550e8400-e29b-41d4-a716-446655440000",
-  "status": "completed",
-  "video_id": "dQw4w9WgXcQ",
-  "video_info": {
-    "title": "Rick Astley - Never Gonna Give You Up",
-    "author": "Rick Astley"
-  },
-  "files": {
-    "audio": null,
-    "transcript": {
-      "url": "/api/v1/files/def456.srt",
-      "size": 12345,
-      "format": "srt",
-      "language": "en"
-    }
-  },
-  "result": {
-    "has_transcript": true,
-    "audio_fallback": false,
-    "reused_audio": false,
-    "reused_transcript": false,
-    "partial_success": true,
-    "failure_details": {
-      "audio": {
-        "success": false,
-        "error": {
-          "code": "RATE_LIMITED",
-          "message": "Rate limited by YouTube",
-          "retry_count": 1
-        }
-      },
-      "transcript": {
-        "success": true
-      }
-    }
-  },
-  "cache_hit": false,
-  "error": null
-}
-```
+缓存命中与部分成功也使用此 `completed` 格式；未产出的文件字段为 `null`。需要进一步区分结果时，可根据 `task_id` 查询任务。未配置下载基址时，`files.*.url` 是相对于下载服务的路径。
 
 #### 任务失败
 
 ```json
 {
-  "event": "task.failed",
-  "task_id": "550e8400-e29b-41d4-a716-446655440000",
+  "task_id": "test-task-001",
   "status": "failed",
   "video_id": "dQw4w9WgXcQ",
-  "video_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
   "video_info": null,
-  "files": {
-    "audio": null,
-    "transcript": null
-  },
+  "files": null,
   "error": {
-    "code": "VIDEO_UNAVAILABLE",
-    "message": "Video not found or removed",
-    "details": {
-      "video_id": "dQw4w9WgXcQ"
-    }
+    "code": "DOWNLOAD_FAILED",
+    "message": "Network timeout",
+    "retry_count": 2
   },
-  "created_at": "2025-12-12T10:00:00Z",
-  "failed_at": "2025-12-12T10:00:10Z",
-  "retry_count": 1
-}
-```
-
-#### 任务取消
-
-```json
-{
-  "event": "task.cancelled",
-  "task_id": "550e8400-e29b-41d4-a716-446655440000",
-  "status": "cancelled",
-  "video_id": "dQw4w9WgXcQ",
-  "message": "Task cancelled by user",
-  "cancelled_at": "2025-12-12T10:00:15Z"
+  "expires_at": null
 }
 ```
 
@@ -258,20 +183,13 @@ X-Timestamp: 1702357425
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `event` | string | 事件类型：`task.completed`, `task.failed`, `task.cancelled` |
-| `task_id` | string | 任务 ID |
-| `status` | string | 任务状态 |
+| `task_id` | string | 任务 ID，与 `X-Task-Id` 一致 |
+| `status` | string | `completed` 或 `failed` |
 | `video_id` | string | 视频 ID |
-| `video_url` | string | 视频 URL |
-| `video_info` | object | 视频元数据（可能为 null） |
-| `files` | object | 文件信息 |
-| `result` | object | 任务结果详情 |
-| `error` | object | 错误信息（失败时） |
-| `cache_hit` | boolean | 是否为缓存命中 |
-| `created_at` | datetime | 创建时间 |
-| `completed_at` | datetime | 完成时间 |
-| `failed_at` | datetime | 失败时间 |
-| `cancelled_at` | datetime | 取消时间 |
+| `video_info` | object / null | 完成时可用的视频元数据 |
+| `files` | object / null | 完成时可用的文件信息 |
+| `error` | object / null | 失败且有错误码时，包含 `code`、`message`、`retry_count` |
+| `expires_at` | datetime / null | 文件过期时间；优先取音频的有效时间，再取字幕 |
 
 ---
 
@@ -334,21 +252,18 @@ async def webhook_handler(request: Request):
     # 处理回调数据
     data = await request.json()
 
-    event = data.get("event")
-    task_id = data.get("task_id")
-    status = data.get("status")
+    task_id = data["task_id"]
+    status = data["status"]
 
-    print(f"Received webhook: {event} for task {task_id}, status: {status}")
+    print(f"Received webhook for task {task_id}, status: {status}")
 
-    # 根据事件类型处理
-    if event == "task.completed":
-        # 处理完成事件
-        files = data.get("files", {})
+    if status == "completed":
+        files = data.get("files") or {}
         if files.get("audio"):
             audio_url = files["audio"]["url"]
             print(f"Audio file ready: {audio_url}")
 
-    elif event == "task.failed":
+    elif status == "failed":
         # 处理失败事件
         error = data.get("error")
         print(f"Task failed: {error}")
@@ -364,7 +279,9 @@ const crypto = require('crypto');
 const express = require('express');
 
 const app = express();
-app.use(express.json());
+app.use(express.json({
+    verify: (req, _res, body) => { req.rawBody = body; },
+}));
 
 function verifySignature(body, signature, secret) {
     const expected = crypto
@@ -380,26 +297,23 @@ app.post('/webhook', (req, res) => {
     // 如果没有配置 callback_secret，则跳过签名验证
     if (signature) {
         const secret = 'your-hmac-secret';
-        const body = JSON.stringify(req.body);
-
-        // 验证签名
-        if (!verifySignature(body, signature, secret)) {
+        // 签名必须验证收到的原始字节，而不是重新序列化 JSON
+        if (!verifySignature(req.rawBody, signature, secret)) {
             return res.status(401).json({ error: 'Invalid signature' });
         }
     }
 
     // 处理回调数据
-    const { event, task_id, status, files, error } = req.body;
+    const { task_id, status, files, error } = req.body;
 
-    console.log(`Received webhook: ${event} for task ${task_id}, status: ${status}`);
+    console.log(`Received webhook for task ${task_id}, status: ${status}`);
 
-    // 根据事件类型处理
-    if (event === 'task.completed') {
+    if (status === 'completed') {
         if (files && files.audio) {
             console.log(`Audio file ready: ${files.audio.url}`);
         }
-    } else if (event === 'task.failed') {
-        console.log(`Task failed: ${error.message}`);
+    } else if (status === 'failed') {
+        console.log(`Task failed: ${error?.message}`);
     }
 
     // 返回 200 状态码
@@ -460,11 +374,10 @@ func webhookHandler(w http.ResponseWriter, r *http.Request) {
     }
 
     // 处理回调数据
-    event := data["event"].(string)
     taskID := data["task_id"].(string)
     status := data["status"].(string)
 
-    fmt.Printf("Received webhook: %s for task %s, status: %s\n", event, taskID, status)
+    fmt.Printf("Received webhook for task %s, status: %s\n", taskID, status)
 
     // 返回 200 状态码
     w.Header().Set("Content-Type", "application/json")
@@ -528,9 +441,9 @@ async def webhook_handler(request: Request):
 
 ### 3. 重试机制
 
-- 如果您的服务器返回非 200 状态码，系统会重试
-- 重试间隔：30 秒
-- 最大重试次数：3 次
+- 网络超时、连接失败或收到 3xx/5xx 会重试；4xx 不重试，2xx 即成功。
+- 每轮最多发送 3 次（含首次）；两次重试分别等待 5 秒和 10 秒。
+- 如果进程中断，仍待发送的终态回调可在重启后或定期恢复；接收方应按 `task_id` 去重。
 
 ### 4. 安全建议
 
@@ -548,7 +461,7 @@ async def webhook_handler(request: Request):
 **可能原因**：
 - callback_url 配置错误
 - 服务器未公网可访问
-- 服务器返回非 200 状态码
+- 服务器未返回 2xx 状态码
 - 防火墙拦截
 
 **排查步骤**：

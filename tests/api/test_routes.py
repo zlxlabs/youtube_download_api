@@ -164,24 +164,12 @@ def client(
 
     # Build a minimal FastAPI app with only the routes we need to test
     from fastapi import FastAPI
-    from src.api.schemas import ComponentStatus, HealthResponse, QueueStatus
 
     app = FastAPI()
     app.include_router(routes_mod.router)
 
     # Override the get_settings dependency so verify_api_key sees our test key
     app.dependency_overrides[get_settings] = lambda: test_settings
-
-    # Register a minimal health endpoint (avoids full lifespan init)
-    @app.get("/health", response_model=HealthResponse)
-    async def health_check() -> HealthResponse:
-        return HealthResponse(
-            status="healthy",
-            version="1.0.0-test",
-            components=ComponentStatus(),
-            queue=QueueStatus(),
-            uptime=42,
-        )
 
     yield TestClient(app)
 
@@ -757,39 +745,89 @@ class TestFileDownload:
 # ==================== Health Check Tests ====================
 
 
+@pytest.fixture
+def health_client(monkeypatch, tmp_path):
+    import httpx
+
+    from src import main
+    from src.config import Settings
+
+    settings = Settings(api_key=TEST_API_KEY, data_dir=tmp_path, cdp_enable_pot_token=True)
+    probe = MagicMock(return_value=httpx.Response(200))
+    http_client = httpx.AsyncClient
+
+    def mock_client(**kwargs):
+        return http_client(transport=httpx.MockTransport(probe), **kwargs)
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", mock_client)
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    database = AsyncMock()
+    database.get_queue_stats.return_value = {"pending": 3, "downloading": 2}
+    files = MagicMock()
+    files.check_disk_space.return_value = True
+    monkeypatch.setattr(main, "db", database)
+    monkeypatch.setattr(main, "file_service", files)
+    monkeypatch.setattr(main, "startup_time", 0)
+    monkeypatch.setattr(main, "download_worker", None)
+    return TestClient(main.app), probe, settings
+
+
 class TestHealthCheck:
-    """Tests for GET /health."""
+    """Tests for the production GET /health route without starting the worker."""
 
-    def test_health_check_returns_200(self, client: TestClient) -> None:
-        """Health endpoint returns 200 with expected structure."""
+    @pytest.mark.parametrize(
+        "probe_status, component, overall",
+        [(200, "ok", "healthy"), (503, "unhealthy (503)", "degraded"),
+         (None, "disabled", "healthy")],
+    )
+    def test_health_check_returns_200(self, health_client, probe_status, component, overall) -> None:
+        client, probe, settings = health_client
+        if probe_status is None:
+            settings.cdp_enable_pot_token = False
+        else:
+            import httpx
+
+            probe.return_value = httpx.Response(probe_status)
+
         response = client.get("/health")
         assert response.status_code == status.HTTP_200_OK
         body = response.json()
-        assert body["status"] == "healthy"
+        assert body["status"] == overall
+        assert body["components"]["pot_provider"] == component
         assert "version" in body
-        assert "components" in body
-        assert "queue" in body
-        assert "uptime" in body
+        assert body["uptime"] == 0
+        if probe_status is None:
+            probe.assert_not_called()
+        else:
+            probe.assert_called_once()
+            assert str(probe.call_args.args[0].url) == f"{settings.pot_server_url}/ping"
 
-    def test_health_check_no_auth_required(self, client: TestClient) -> None:
-        """Health endpoint does not require authentication."""
-        # No X-API-Key header, should still succeed
+    def test_health_check_no_auth_required(self, health_client) -> None:
+        client, _, _ = health_client
         response = client.get("/health")
         assert response.status_code == status.HTTP_200_OK
 
-    def test_health_check_components_present(self, client: TestClient) -> None:
-        """Health response includes all expected component fields."""
+    def test_health_check_components_present(self, health_client) -> None:
+        client, _, _ = health_client
         response = client.get("/health")
-        body = response.json()
-        components = body["components"]
-        assert "database" in components
-        assert "pot_provider" in components
-        assert "disk_space" in components
+        components = response.json()["components"]
+        assert components["database"] == "ok"
+        assert components["pot_provider"] == "ok"
+        assert components["disk_space"] == "ok"
 
-    def test_health_check_queue_stats(self, client: TestClient) -> None:
-        """Health response includes queue statistics."""
+    def test_health_check_uninitialized_dependencies(self, health_client, monkeypatch) -> None:
+        from src import main
+
+        client, _, settings = health_client
+        settings.cdp_enable_pot_token = False
+        monkeypatch.setattr(main, "db", None)
+        monkeypatch.setattr(main, "file_service", None)
+        body = client.get("/health").json()
+        assert body["status"] == "degraded"
+        assert body["components"]["database"] == "unavailable"
+        assert body["components"]["disk_space"] == "unavailable"
+
+    def test_health_check_queue_stats(self, health_client) -> None:
+        client, _, _ = health_client
         response = client.get("/health")
-        body = response.json()
-        queue = body["queue"]
-        assert "pending" in queue
-        assert "downloading" in queue
+        assert response.json()["queue"] == {"pending": 3, "downloading": 2}

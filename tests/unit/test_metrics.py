@@ -59,8 +59,8 @@ class TestMetricsCollector:
         })
 
         output = mc.generate_metrics().decode()
-        assert 'ytdl_downloader_requests_total{downloader="cdp",result="success"}' in output
-        assert 'ytdl_downloader_requests_total{downloader="cdp",result="failure"}' in output
+        assert 'ytdl_downloader_requests_total{downloader="cdp",result="success"} 8.0' in output.splitlines()
+        assert 'ytdl_downloader_requests_total{downloader="cdp",result="failure"} 3.0' in output.splitlines()
 
     def test_sync_downloader_stats_no_negative_deltas(self):
         """Downloader stats should not produce negative deltas (e.g. after restart)."""
@@ -76,9 +76,9 @@ class TestMetricsCollector:
             "ytdlp": {"success": 2, "failure": 1, "total": 3, "success_rate": 0.67},
         })
 
-        # Should not raise any errors
-        output = mc.generate_metrics().decode()
-        assert "ytdl_downloader_requests_total" in output
+        output = mc.generate_metrics().decode().splitlines()
+        assert 'ytdl_downloader_requests_total{downloader="ytdlp",result="success"} 10.0' in output
+        assert 'ytdl_downloader_requests_total{downloader="ytdlp",result="failure"} 5.0' in output
 
     def test_sync_circuit_breaker_states(self):
         """Circuit breaker states should be mapped to numeric values."""
@@ -133,8 +133,12 @@ class TestMetricsCollector:
     def test_zero_duration_not_recorded(self):
         """Negative durations should not be recorded."""
         mc = MetricsCollector()
-        # Should not raise
+        mc.record_task_duration("queue", 2.0)
         mc.record_task_duration("queue", -5.0)
+
+        output = mc.generate_metrics().decode().splitlines()
+        assert 'ytdl_task_duration_seconds_count{phase="queue"} 1.0' in output
+        assert 'ytdl_task_duration_seconds_sum{phase="queue"} 2.0' in output
 
     def test_empty_stats_summary(self):
         """Syncing empty stats should not raise."""

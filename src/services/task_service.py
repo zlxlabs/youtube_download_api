@@ -77,6 +77,10 @@ class VideoNotDownloadableError(Exception):
         super().__init__(message)
 
 
+class CallbackConflictError(Exception):
+    """The covering active task cannot accept the requested webhook."""
+
+
 class TaskService:
     """
     Service for managing download tasks.
@@ -192,13 +196,39 @@ class TaskService:
         # If all requested resources exist, return immediately (cache hit)
         if not need_audio and not need_transcript:
             logger.info(f"Cache hit for video {video_id}: all requested resources exist")
-            return await self._build_cached_response(
+            response = await self._build_cached_response(
                 video_id=video_id,
                 video_url=request.video_url,
                 request=request,
                 audio_file=existing_audio,
                 transcript_file=existing_transcript,
             )
+            if request.callback_url:
+                # Commit a terminal outbox row before returning; no download is queued.
+                task_id = str(uuid4())
+                async with self.db.transaction():
+                    await self.db.execute(
+                        """
+                        INSERT INTO tasks (
+                            id, video_id, video_url, status, priority,
+                            include_audio, include_transcript, audio_file_id,
+                            transcript_file_id, reused_audio, reused_transcript,
+                            callback_url, callback_secret, callback_status, created_at, completed_at
+                        ) VALUES (?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                        """,
+                        (
+                            task_id, video_id, request.video_url, request.priority.value,
+                            request.include_audio, request.include_transcript,
+                            existing_audio.id if request.include_audio and existing_audio else None,
+                            existing_transcript.id if request.include_transcript and existing_transcript else None,
+                            request.include_audio, request.include_transcript,
+                            str(request.callback_url), request.callback_secret,
+                            response.created_at, response.completed_at,
+                        ),
+                    )
+                response.task_id = task_id
+                response.priority = request.priority
+            return response
 
         # Check for active (pending/downloading) tasks for same video.
         # 同一视频允许同时存在多条活跃任务（如旧的 audio-only 任务仍在跑，又来了
@@ -218,6 +248,24 @@ class TaskService:
                 covers_audio = (not need_audio) or active_task.include_audio
                 covers_transcript = (not need_transcript) or active_task.include_transcript
                 if covers_audio and covers_transcript:
+                    if request.callback_url:
+                        url, secret = str(request.callback_url), request.callback_secret
+                        # The worker may finish between the active-task read and registration.
+                        # Never overwrite a different callback or attach to a terminal row.
+                        async with self.db.transaction():
+                            cursor = await self.db.execute(
+                                """
+                                UPDATE tasks SET callback_url = ?, callback_secret = ?, callback_status = 'pending'
+                                WHERE id = ? AND status IN ('pending', 'downloading')
+                                  AND (callback_url IS NULL OR callback_url = '' OR
+                                       (callback_url = ? AND callback_secret IS ? AND callback_status = 'pending'))
+                                """,
+                                (url, secret, active_task.id, url, secret),
+                            )
+                            if cursor.rowcount != 1:
+                                raise CallbackConflictError(
+                                    "Active task no longer accepts this webhook or has a different webhook configured"
+                                )
                     logger.info(f"Found active task for video {video_id}: {active_task.id}")
                     response = await self._build_task_response(active_task)
                     response.message = "Task already in progress"
@@ -511,10 +559,10 @@ class TaskService:
                 transcript=transcript_info,
             )
 
-        # Set expiry based on file expiry
-        if audio_file:
+        # Match the expiry of the first file returned to this request.
+        if audio_info and audio_file:
             response.expires_at = audio_file.expires_at
-        elif transcript_file:
+        if response.expires_at is None and transcript_info and transcript_file:
             response.expires_at = transcript_file.expires_at
 
         return response
