@@ -44,6 +44,7 @@ from src.downloaders.cdp.models import (
     CDPHealthStatus,
     CDPInstanceHealth,
 )
+from src.downloaders.cdp.subtitle_fetcher import describe_exception
 from src.downloaders.exceptions import DownloaderError
 from src.downloaders.models import DownloaderResult, DownloaderType, VideoMetadata
 from src.utils.logger import logger
@@ -190,7 +191,7 @@ class CDPDownloader(BaseDownloader):
                 await CDPDownloader._browser.close()
                 logger.info("[cdp] Browser closed")
             except Exception as e:
-                logger.debug(f"[cdp] Error closing browser: {e}")
+                logger.debug(f"[cdp] Error closing browser: {describe_exception(e)}")
             finally:
                 CDPDownloader._browser = None
 
@@ -200,7 +201,7 @@ class CDPDownloader(BaseDownloader):
                 await CDPDownloader._playwright.stop()
                 logger.info("[cdp] Playwright driver stopped")
             except Exception as e:
-                logger.debug(f"[cdp] Error stopping playwright: {e}")
+                logger.debug(f"[cdp] Error stopping playwright: {describe_exception(e)}")
             finally:
                 CDPDownloader._playwright = None
 
@@ -304,7 +305,7 @@ class CDPDownloader(BaseDownloader):
             )
 
         except Exception as e:
-            error_msg = str(e)
+            error_msg = describe_exception(e)
 
             # 健康检查失败
             await self._update_circuit_breaker(success=False)
@@ -415,7 +416,7 @@ class CDPDownloader(BaseDownloader):
                         await asyncio.wait_for(kept_page.close(), timeout=5)
                         logger.debug("[cdp] Closed kept page after new page created")
                     except (asyncio.TimeoutError, Exception) as e:
-                        logger.warning(f"[cdp] Failed to close kept page: {e}")
+                        logger.warning(f"[cdp] Failed to close kept page: {describe_exception(e)}")
                     self._behavior_simulator._owned_pages.discard(kept_page)
 
                 # 6. 启动后台人类行为模拟（异步，不阻塞）
@@ -641,7 +642,7 @@ class CDPDownloader(BaseDownloader):
                 except Exception as e:
                     # 检查连接状态时出错，可能浏览器已关闭
                     logger.warning(
-                        f"[cdp] Failed to check browser connection status: {e}, "
+                        f"[cdp] Failed to check browser connection status: {describe_exception(e)}, "
                         "will reconnect"
                     )
                     CDPDownloader._browser = None
@@ -652,7 +653,7 @@ class CDPDownloader(BaseDownloader):
                     await CDPDownloader._playwright.stop()
                     logger.debug("[cdp] Stopped old playwright driver before reconnect")
                 except Exception as e:
-                    logger.debug(f"[cdp] Error stopping old playwright: {e}")
+                    logger.debug(f"[cdp] Error stopping old playwright: {describe_exception(e)}")
                 finally:
                     CDPDownloader._playwright = None
 
@@ -707,7 +708,8 @@ class CDPDownloader(BaseDownloader):
                     return browser, cdp_url
 
                 except Exception as e:
-                    error_msg = f"{cdp_url}: {str(e)}"
+                    detail = describe_exception(e)
+                    error_msg = f"{cdp_url}: {detail}"
                     errors.append(error_msg)
                     logger.warning(f"[cdp] Connection failed: {error_msg}")
 
@@ -715,7 +717,7 @@ class CDPDownloader(BaseDownloader):
                     if instance_health:
                         instance_health.is_healthy = False
                         instance_health.consecutive_failures += 1
-                        instance_health.last_error = str(e)
+                        instance_health.last_error = detail
                         instance_health.last_check_time = time.time()
 
                         # 触发实例级熔断
@@ -761,7 +763,7 @@ class CDPDownloader(BaseDownloader):
                 return candidate_context
             except Exception as e:
                 logger.warning(
-                    f"[cdp] Existing context invalid: {e}, creating new context"
+                    f"[cdp] Existing context invalid: {describe_exception(e)}, creating new context"
                 )
                 try:
                     await candidate_context.close()
@@ -819,7 +821,7 @@ class CDPDownloader(BaseDownloader):
             except asyncio.CancelledError:
                 logger.debug(f"[cdp] Background task cancelled for {video_id}")
             except Exception as e:
-                logger.error(f"[cdp] Background task failed for {video_id}: {e}")
+                logger.error(f"[cdp] Background task failed for {video_id}: {describe_exception(e)}")
 
         task.add_done_callback(handle_task_exception)
         return True
@@ -872,11 +874,12 @@ class CDPDownloader(BaseDownloader):
 
         except Exception as e:
             # 同步失败不影响主流程
+            detail = describe_exception(e)
             logger.warning(
-                f"[cdp] Failed to sync cookies to shared location: {e}",
+                f"[cdp] Failed to sync cookies to shared location: {detail}",
                 extra={
                     "event": "cdp_cookie_sync_failed",
-                    "error": str(e),
+                    "error": detail,
                 }
             )
 
@@ -949,7 +952,7 @@ class CDPDownloader(BaseDownloader):
         task_id: str,
     ):
         """错误处理。"""
-        logger.error(f"[cdp] Download error for {video_id}: {error}")
+        logger.error(f"[cdp] Download error for {video_id}: {describe_exception(error)}")
 
     # ========== 通知方法 ==========
 
@@ -967,7 +970,7 @@ class CDPDownloader(BaseDownloader):
             try:
                 self._notify_service = NotificationService(self.settings)
             except Exception as e:
-                logger.warning(f"[cdp] Failed to initialize NotificationService: {e}")
+                logger.warning(f"[cdp] Failed to initialize NotificationService: {describe_exception(e)}")
                 return None
 
         return self._notify_service
@@ -1023,7 +1026,7 @@ class CDPDownloader(BaseDownloader):
             )
 
         except Exception as e:
-            logger.error(f"[cdp] Failed to send connection failure notification: {e}")
+            logger.error(f"[cdp] Failed to send connection failure notification: {describe_exception(e)}")
 
     async def _notify_circuit_breaker_open(
         self,
@@ -1057,7 +1060,7 @@ class CDPDownloader(BaseDownloader):
             )
 
         except Exception as e:
-            logger.error(f"[cdp] Failed to send circuit breaker notification: {e}")
+            logger.error(f"[cdp] Failed to send circuit breaker notification: {describe_exception(e)}")
 
     async def _notify_cdp_recovered(self) -> None:
         """
@@ -1076,4 +1079,4 @@ class CDPDownloader(BaseDownloader):
             )
 
         except Exception as e:
-            logger.error(f"[cdp] Failed to send CDP recovery notification: {e}")
+            logger.error(f"[cdp] Failed to send CDP recovery notification: {describe_exception(e)}")

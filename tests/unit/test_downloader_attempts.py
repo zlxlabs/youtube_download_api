@@ -8,14 +8,18 @@ error_code/message）"序列化写入 tasks.failure_details 列，用于失败�
 """
 
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from src.config import Settings
+from src.core.downloader import DownloadError as YtdlpDownloadError
 from src.db.models import ErrorCode
+from src.downloaders.cdp.downloader import CDPDownloader
 from src.downloaders.exceptions import AllDownloadersFailed, DownloaderAttempt, DownloaderError
 from src.downloaders.manager import DownloaderManager
+from src.downloaders.ytdlp_downloader import YtdlpDownloader
 
 
 def _make_manager(mock_settings: MagicMock) -> DownloaderManager:
@@ -198,3 +202,53 @@ class TestAllDownloadersFailedAttempts:
         assert mock_downloader1.download_resources.call_count == 0
         assert attempts[1].downloader == "tikhub"
         assert attempts[1].error_code == "DOWNLOAD_FAILED"
+
+
+async def test_cdp_connection_error_keeps_exception_type(test_settings, tmp_path, monkeypatch):
+    cdp_url = "http://cdp.test:9222"
+    settings = test_settings.model_copy(update={"cdp_urls": cdp_url})
+    monkeypatch.setattr(CDPDownloader, "_cdp_health_status", {})
+    monkeypatch.setattr(CDPDownloader, "_browser_lock", None)
+    monkeypatch.setattr(CDPDownloader, "_browser", None)
+    monkeypatch.setattr(CDPDownloader, "_playwright", None)
+    downloader = CDPDownloader(settings)
+    monkeypatch.setattr(downloader, "_update_circuit_breaker", AsyncMock())
+    playwright = MagicMock()
+    playwright.chromium.connect_over_cdp = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    playwright.stop = AsyncMock()
+
+    with (
+        patch("src.downloaders.cdp.downloader.async_playwright") as start_playwright,
+        patch("src.downloaders.cdp.downloader.logger.error") as log_error,
+        pytest.raises(DownloaderError) as exc,
+    ):
+        start_playwright.return_value.start = AsyncMock(return_value=playwright)
+        await downloader.download_resources("https://example.test/video", "video", tmp_path)
+
+    assert exc.value.error_code == ErrorCode.CDP_CONNECTION_FAILED
+    assert exc.value.message == f"Failed to connect to all CDP instances:\n  - {cdp_url}: ConnectTimeout"
+    assert downloader._cdp_health_status[cdp_url].last_error == "ConnectTimeout"
+    log_error.assert_called_once_with(f"[cdp] Download error for video: DownloaderError: {exc.value}")
+
+
+@pytest.mark.parametrize(
+    ("error", "error_code", "detail"),
+    [
+        (httpx.ReadTimeout(""), ErrorCode.DOWNLOAD_FAILED, "ReadTimeout"),
+        (httpx.ConnectError("connection reset"), ErrorCode.DOWNLOAD_FAILED, "ConnectError: connection reset"),
+        (YtdlpDownloadError(ErrorCode.NETWORK_ERROR, ""), ErrorCode.NETWORK_ERROR, "DownloadError"),
+    ],
+)
+async def test_ytdlp_download_error_keeps_exception_type(test_settings, tmp_path, error, error_code, detail):
+    downloader = YtdlpDownloader(test_settings)
+    with (
+        patch.object(downloader._downloader, "download", AsyncMock(side_effect=error)),
+        pytest.raises(DownloaderError) as exc,
+    ):
+        await downloader.download_resources(
+            "https://example.test/video", "video", tmp_path, include_transcript=False
+        )
+
+    assert exc.value.message == detail
+    assert exc.value.error_code == error_code
+    assert exc.value.__cause__ is error

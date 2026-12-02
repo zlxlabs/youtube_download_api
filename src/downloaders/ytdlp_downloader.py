@@ -182,11 +182,12 @@ class YtdlpDownloader(BaseDownloader):
                     f"[ytdlp] {reason} - will not try other downloaders"
                 )
 
+            detail = e.message or type(e).__name__
             logger.error(
-                f"[ytdlp] Download failed: {e.error_code.value} - {e.message}"
+                f"[ytdlp] Download failed: {e.error_code.value} - {detail}"
             )
             raise DownloaderError(
-                message=e.message,
+                message=detail,
                 error_code=e.error_code,
                 downloader=self.name,
                 http_status_code=http_status,
@@ -195,9 +196,10 @@ class YtdlpDownloader(BaseDownloader):
             ) from e
 
         except Exception as e:
-            logger.error(f"[ytdlp] Unexpected error: {e}")
+            detail = ": ".join(filter(None, (type(e).__name__, str(e))))
+            logger.error(f"[ytdlp] Unexpected error: {detail}")
             raise DownloaderError(
-                message=str(e),
+                message=detail,
                 error_code=ErrorCode.DOWNLOAD_FAILED,
                 downloader=self.name,
             ) from e
@@ -247,11 +249,12 @@ class YtdlpDownloader(BaseDownloader):
         except YtdlpDownloadError as e:
             # 下载失败，记录错误但不立即抛出
             http_status = getattr(e, "http_status_code", None)
-            audio_error = f"{e.error_code.value}: {e.message}"
+            detail = e.message or type(e).__name__
+            audio_error = f"{e.error_code.value}: {detail}"
             audio_error_code = e.error_code.value
 
             if http_status == 403:
-                audio_error = f"IP_BANNED_403: {e.message}"
+                audio_error = f"IP_BANNED_403: {detail}"
 
             logger.warning(
                 f"[ytdlp] Full download failed: {audio_error}, "
@@ -312,7 +315,8 @@ class YtdlpDownloader(BaseDownloader):
 
             except YtdlpDownloadError as transcript_err:
                 # 字幕也失败
-                transcript_error = f"{transcript_err.error_code.value}: {transcript_err.message}"
+                transcript_detail = transcript_err.message or type(transcript_err).__name__
+                transcript_error = f"{transcript_err.error_code.value}: {transcript_detail}"
                 transcript_error_code = transcript_err.error_code.value
 
                 logger.error(
@@ -448,24 +452,25 @@ class YtdlpDownloader(BaseDownloader):
                 "duration": video_info.duration,
                 "live_broadcast_content": video_info.live_broadcast_content,
             }
-        except YtdlpDownloadError as e:
-            if e.error_code == ErrorCode.VIDEO_REGION_BLOCKED or e.error_code in CONTENT_LEVEL_ERROR_CODES:
+        except Exception as e:
+            if isinstance(e, YtdlpDownloadError) and (
+                e.error_code == ErrorCode.VIDEO_REGION_BLOCKED
+                or e.error_code in CONTENT_LEVEL_ERROR_CODES
+            ):
+                detail = e.message or type(e).__name__
                 logger.warning(
                     f"[ytdlp] Propagating metadata error: "
-                    f"{e.error_code.value} - {e.message}"
+                    f"{e.error_code.value} - {detail}"
                 )
                 raise DownloaderError(
-                    message=e.message,
+                    message=detail,
                     error_code=e.error_code,
                     downloader=self.name,
                     http_status_code=e.http_status_code,
                 ) from e
-            # 非内容级错误（网络错误、限流、PO Token 失败等）：维持原有行为，
-            # 吞掉异常返回 None，交由 DownloaderManager 的降级/重试逻辑处理。
-            logger.warning(f"[ytdlp] Failed to get video metadata: {e}")
-            return None
-        except Exception as e:
-            logger.warning(f"[ytdlp] Failed to get video metadata: {e}")
+            # 非内容级错误仍返回 None，交由 DownloaderManager 的降级/重试逻辑处理。
+            detail = ": ".join(filter(None, (type(e).__name__, str(e))))
+            logger.warning(f"[ytdlp] Failed to get video metadata: {detail}")
             return None
 
     def _convert_video_info(self, video_info: VideoInfo, video_id: str) -> VideoMetadata:
