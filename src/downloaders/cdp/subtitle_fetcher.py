@@ -14,6 +14,13 @@ from src.utils.logger import logger
 SUBTITLE_PRIORITY = ["zh-Hans", "zh-Hant", "zh", "en"]
 
 
+def describe_exception(error: Exception) -> str:
+    """保留异常类型；仅在消息非空时追加消息。"""
+    message = str(error)
+    name = type(error).__name__
+    return f"{name}: {message}" if message else name
+
+
 def _ms_to_srt_time(ms: int) -> str:
     hours = ms // 3600000
     minutes = (ms % 3600000) // 60000
@@ -53,7 +60,7 @@ def convert_json3_to_srt(json3_path: Path) -> Optional[Path]:
         json3_path.unlink()
         return srt_path
     except Exception as e:
-        logger.error(f"[subtitle] Failed to convert json3 to srt: {e}")
+        logger.error(f"[subtitle] Failed to convert json3 to srt: {describe_exception(e)}")
         return None
 
 
@@ -141,7 +148,7 @@ async def fetch_subtitle(
             response = await client.get(subtitle.url)
     except Exception as e:
         raise DownloaderError(
-            message=f"Subtitle download failed: {e}",
+            message=f"Subtitle download failed: {describe_exception(e)}",
             error_code=ErrorCode.NETWORK_ERROR,
             downloader=downloader_name,
             operation="transcript",
