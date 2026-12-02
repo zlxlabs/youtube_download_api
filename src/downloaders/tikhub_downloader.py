@@ -277,7 +277,19 @@ class TikHubDownloader(BaseDownloader):
             params["need_format"] = "true"
         else:
             endpoint = CAPTIONS
-        payload = await request_web_v2(self.client, self.api_key, endpoint, params)
+        try:
+            payload = await request_web_v2(self.client, self.api_key, endpoint, params)
+        except httpx.HTTPStatusError as exc:
+            if capability != "transcript_list" or exc.response.status_code != 429:
+                raise
+            # 目录限流是服务级故障，不能作为部分成功绕过熔断器。
+            raise DownloaderError(
+                message="API rate limit exceeded (HTTP 429)",
+                error_code=ErrorCode.RATE_LIMITED,
+                downloader=self.name,
+                http_status_code=429,
+                operation="transcript",
+            ) from exc
         if not isinstance(payload, dict):
             raise TikHubError(f"{endpoint}: expected an object in data")
         if capability == "transcript_list":

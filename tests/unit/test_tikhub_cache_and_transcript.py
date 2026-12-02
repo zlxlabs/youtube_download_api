@@ -425,6 +425,33 @@ class TestSubtitleFailureSemantics:
         assert stack.fake.audio_requests == []
         assert [p["language_code"] for p in stack.fake.subtitle_requests] == ([] if incomplete_directory else ["en"])
 
+    @pytest.mark.parametrize("include_audio", [False, True], ids=["subtitle-only", "mixed"])
+    async def test_subtitle_directory_429_counts_toward_circuit_breaker(self, stack, include_audio):
+        stack.fake.directory_status = 429
+        manager = stack.manager
+        manager.circuit_breakers["tikhub"].failure_threshold = 2
+        args = (TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp, include_audio, True)
+
+        with pytest.raises(DownloaderError) as direct:
+            await manager.downloaders[0].download_resources(*args)
+        assert direct.value.error_code == ErrorCode.RATE_LIMITED
+        assert direct.value.http_status_code == 429
+
+        for count, state in [(1, "closed"), (2, "open")]:
+            with pytest.raises(AllDownloadersFailed) as managed:
+                await manager.download_with_fallback(*args)
+            assert managed.value.error_code == ErrorCode.RATE_LIMITED
+            summary = manager.get_circuit_breaker_states()["tikhub"]
+            assert summary["failure_count"] == count
+            assert summary["state"] == state
+
+        requests = list(stack.fake.requests)
+        with pytest.raises(AllDownloadersFailed, match="Circuit breaker open"):
+            await manager.download_with_fallback(*args)
+        assert stack.fake.requests == requests
+        assert stack.fake.probes == [{"video_id": TEST_VIDEO_ID}] * 3
+        assert stack.fake.subtitle_requests == []
+
     async def test_download_subtitle_raises_instead_of_returning_none(self, stack):
         stack.fake.subtitle_status = 503
         with pytest.raises(httpx.HTTPStatusError, match="503"):
