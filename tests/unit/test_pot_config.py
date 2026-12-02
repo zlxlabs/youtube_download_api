@@ -8,6 +8,7 @@ Usage:
 
 import os
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 # Fix Windows encoding
@@ -129,6 +130,38 @@ def test_ytdlp_with_pot():
         )
         assert info["title"] == "Test Video"
         assert len(info["formats"]) == 1
+
+
+def test_pot_server_env_reaches_yt_dlp_only_for_configured_url(monkeypatch, tmp_path: Path):
+    from src.config import Settings
+    from src.core.downloader import YouTubeDownloader
+    from src.downloaders.pot_health import PotProviderHealthTracker
+
+    monkeypatch.setattr(PotProviderHealthTracker, "is_available", lambda self: True)
+    video_id = "dQw4w9WgXcQ"
+    video_url = f"https://www.youtube.com/watch?v={video_id}"
+    for pot_url, expected in (
+        ("http://pot-provider:4416", {"base_url": ["http://pot-provider:4416"]}),
+        ("http://<pot-provider-host>:4416", None),
+        ("", None),
+    ):
+        monkeypatch.setenv("POT_SERVER_URL", pot_url)
+        settings = Settings(
+            _env_file=None, api_key="test-key", data_dir=tmp_path,
+            cdp_enable_pot_token=True,
+        )
+        downloader = YouTubeDownloader(settings)
+        with patch("src.core.downloader.yt_dlp.YoutubeDL") as ydl:
+            ydl.return_value.__enter__.return_value.extract_info.return_value = {"id": video_id}
+            downloader._extract_info_only(video_url)
+
+        ydl.assert_called_once()
+        (opts,) = ydl.call_args.args
+        provider_key = "youtubepot-bgutilhttp"
+        if expected is None:
+            assert provider_key not in opts["extractor_args"]
+        else:
+            assert opts["extractor_args"][provider_key] == expected
 
 
 # ---------------------------------------------------------------------------

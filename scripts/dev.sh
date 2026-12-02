@@ -36,7 +36,7 @@ echo -e "\033[33mWaiting for pot-provider to be ready...\033[0m"
 sleep 5
 
 # Check pot-provider health
-if curl -s -f http://localhost:4416/health > /dev/null 2>&1; then
+if curl -s -f http://localhost:4416/ping > /dev/null 2>&1; then
     echo -e "\033[32mpot-provider is ready\033[0m"
 else
     echo -e "\033[33mWarning: pot-provider may not be ready yet\033[0m"

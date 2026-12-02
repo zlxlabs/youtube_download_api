@@ -34,7 +34,7 @@ Start-Sleep -Seconds 5
 
 # Check pot-provider health
 try {
-    $response = Invoke-WebRequest -Uri "http://localhost:4416/health" -TimeoutSec 5
+    $response = Invoke-WebRequest -Uri "http://localhost:4416/ping" -TimeoutSec 5
     Write-Host "pot-provider is ready" -ForegroundColor Green
 } catch {
     Write-Host "Warning: pot-provider may not be ready yet" -ForegroundColor Yellow

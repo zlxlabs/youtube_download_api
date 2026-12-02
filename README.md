@@ -47,7 +47,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # 3. 复制配置文件
 cp .env.example .env
-# 编辑 .env，填入必要配置（至少 API_KEY）
+# 编辑 .env，至少填写 API_KEY；本机运行 API 时设置 POT_SERVER_URL=http://localhost:4416
 
 # 4. 启动服务（Windows）
 .\scripts\dev.ps1
@@ -77,16 +77,24 @@ curl -X POST http://localhost:8000/api/v1/tasks \
 
 ### Docker 部署
 
+需要 Docker Compose v2.24.0 或更新版本（支持可选的 `env_file`）。在仓库根目录执行：
+
 ```bash
-# 1. 复制生产配置
+# 1. 复制生产配置，编辑 .env（至少设置 API_KEY）
 cp .env.example .env
 
-# 2. 构建并启动
-docker-compose -f docker/docker-compose.prod.yml up -d
+# 如需启用 Sentry / GlitchTip，在仓库根目录创建 ops.env 并填入实际的 SENTRY_DSN
+# cp ops.env.example ops.env
+
+# 2. 校验配置（不打印解析后的环境变量），然后启动
+docker compose --env-file .env -f docker/docker-compose.prod.yml config --quiet
+docker compose --env-file .env -f docker/docker-compose.prod.yml up -d
 
 # 3. 查看日志
-docker-compose -f docker/docker-compose.prod.yml logs -f youtube-api
+docker compose --env-file .env -f docker/docker-compose.prod.yml logs -f youtube-api
 ```
+
+生产容器内使用 `PORT=8000`；如需更换宿主机端口，修改 `HOST_PORT`，并同步更新 `BASE_URL`（应为调用方可访问的下载基址）。容器间访问 PO Token provider 使用 `http://pot-provider:4416`；在宿主机直接运行 API 时，改用 `http://localhost:4416`（默认 `POT_PORT`）。
 
 ## 文档导航
 

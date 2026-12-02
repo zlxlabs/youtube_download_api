@@ -121,6 +121,8 @@ X-Timestamp: 1702357425
 
 ### 回调数据结构
 
+以下两个示例展示服务实际发送的 JSON。顶层七个键始终存在；可选值缺失时发送 `null`，不会省略键。
+
 #### 任务完成
 
 ```json
@@ -159,7 +161,9 @@ X-Timestamp: 1702357425
 }
 ```
 
-缓存命中与部分成功也使用此 `completed` 格式；未产出的文件字段为 `null`。需要进一步区分结果时，可根据 `task_id` 查询任务。未配置下载基址时，`files.*.url` 是相对于下载服务的路径。
+缓存命中与部分成功也使用 `completed`。如果只有一种文件，另一种文件的键是 `null`；两种文件都没有时，整个 `files` 是 `null`。需要进一步区分结果时，可根据 `task_id` 查询任务。
+
+音频和字幕 URL 的格式相同：`{BASE_URL}/api/v1/files/{file_id}`，不会附加文件名或查询参数。`BASE_URL` 为空时，发送相对于下载服务的 `/api/v1/files/{file_id}`。`size` 的单位为字节；`bitrate` 为音频码率（kbps，未知时为 `null`），`language` 为字幕的语言代码（如 `en`，未知时为 `null`）。
 
 #### 任务失败
 
@@ -186,10 +190,10 @@ X-Timestamp: 1702357425
 | `task_id` | string | 任务 ID，与 `X-Task-Id` 一致 |
 | `status` | string | `completed` 或 `failed` |
 | `video_id` | string | 视频 ID |
-| `video_info` | object / null | 完成时可用的视频元数据 |
-| `files` | object / null | 完成时可用的文件信息 |
-| `error` | object / null | 失败且有错误码时，包含 `code`、`message`、`retry_count` |
-| `expires_at` | datetime / null | 文件过期时间；优先取音频的有效时间，再取字幕 |
+| `video_info` | object / null | 仅在任务完成且有视频元数据时为对象；缺失的元数据字段为 `null` |
+| `files` | object / null | 仅在任务完成且有可用文件记录时为对象，包含 `audio`、`transcript` |
+| `error` | object / null | 仅在任务失败且有错误码时为对象，包含 `code`、`message`、`retry_count`；无错误消息时为 `Unknown error` |
+| `expires_at` | string / null | ISO 8601 文件过期时间；优先取音频文件记录的过期时间，再取字幕，没有则为 `null` |
 
 ---
 

@@ -26,7 +26,7 @@ except ImportError:
 class ProductionConfigChecker:
     """生产环境配置检查器"""
 
-    def __init__(self, env_file: str = "docker/.env"):
+    def __init__(self, env_file: str = ".env"):
         """初始化检查器"""
         self.env_file = Path(env_file)
         self.config = {}
@@ -77,9 +77,9 @@ class ProductionConfigChecker:
             print("   3. 防火墙允许 4416 端口通信")
 
         # 尝试连接
-        print(f"\n🔍 测试连接 {pot_url}/health ...")
+        print(f"\n🔍 测试连接 {pot_url}/ping ...")
         try:
-            response = httpx.get(f"{pot_url}/health", timeout=10.0)
+            response = httpx.get(f"{pot_url}/ping", timeout=10.0)
             if response.status_code == 200:
                 print(f"✅ PO Token 服务连接成功 (HTTP {response.status_code})")
                 print(f"   响应内容: {response.text[:100]}")
@@ -100,7 +100,7 @@ class ProductionConfigChecker:
             print("   3. 网络不通（防火墙/路由问题）")
             print("\n排查步骤:")
             print(f"   # 从 YouTube API 容器内测试")
-            print(f"   docker exec youtube-api curl -v {pot_url}/health")
+            print(f"   docker exec youtube-api curl -v {pot_url}/ping")
             return False
         except httpx.ConnectError as e:
             self.issues.append(f"无法连接到 PO Token 服务: {e}")
@@ -400,7 +400,7 @@ class ProductionConfigChecker:
                 (
                     "2. 增加任务间隔时间",
                     [
-                        "编辑 docker/.env 文件",
+                        "编辑仓库根目录的 .env 文件",
                         "修改: TASK_INTERVAL_MIN=600",
                         "修改: TASK_INTERVAL_MAX=1800",
                         "重启服务应用配置",
@@ -416,7 +416,7 @@ class ProductionConfigChecker:
                     [
                         "检查 pot-provider 容器状态: docker ps | grep pot",
                         "查看 pot-provider 日志: docker logs pot-provider",
-                        "从容器内测试连接: docker exec youtube-api curl -v <POT_URL>/health",
+                        "从容器内测试连接: docker exec youtube-api curl -v <POT_URL>/ping",
                         "如果连接失败，检查网络配置和防火墙",
                     ],
                 )
@@ -510,7 +510,7 @@ class ProductionConfigChecker:
 def main():
     """主函数"""
     # 检查是否指定了配置文件
-    env_file = "docker/.env" if len(sys.argv) < 2 else sys.argv[1]
+    env_file = ".env" if len(sys.argv) < 2 else sys.argv[1]
 
     checker = ProductionConfigChecker(env_file)
     exit_code = checker.run()
