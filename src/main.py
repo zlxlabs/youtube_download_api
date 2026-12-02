@@ -158,7 +158,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         raise RuntimeError(f"Service initialization failed: {e}") from e
 
     # Set services for API routes
-    set_services(task_service, file_service)
+    set_services(task_service, file_service, callback_service)
     set_vr_file_service(file_service)
     set_video_info_services(db, downloader_manager)
     if manual_upload_service:
@@ -401,32 +401,41 @@ async def health_check() -> HealthResponse:
     queue = QueueStatus()
 
     # Check database
-    try:
-        if db:
+    database_ok = False
+    if db is None:
+        components.database = "unavailable"
+    else:
+        try:
             stats = await db.get_queue_stats()
             queue.pending = stats["pending"]
             queue.downloading = stats["downloading"]
-    except Exception as e:
-        components.database = f"error: {e}"
-        logger.error(f"Database health check failed: {e}")
+            database_ok = True
+        except Exception as e:
+            components.database = f"error: {e}"
+            logger.error(f"Database health check failed: {e}")
 
     # Check PO Token provider (仅在功能启用时检查)
+    pot_server_ok = not settings.cdp_enable_pot_token
     if settings.cdp_enable_pot_token:
         try:
             async with httpx.AsyncClient(timeout=5) as client:
                 response = await client.get(f"{settings.pot_server_url}/ping")
-                if response.status_code != 200:
+                pot_server_ok = response.status_code == 200
+                if not pot_server_ok:
                     components.pot_provider = f"unhealthy ({response.status_code})"
         except Exception as e:
+            pot_server_ok = False
             components.pot_provider = f"unreachable: {e}"
             logger.warning(f"PO Token provider health check failed: {e}")
     else:
         components.pot_provider = "disabled"
 
     # Check disk space
-    if file_service:
-        if not file_service.check_disk_space(required_mb=100):
-            components.disk_space = "low"
+    disk_ok = file_service is not None and file_service.check_disk_space(required_mb=100)
+    if file_service is None:
+        components.disk_space = "unavailable"
+    elif not disk_ok:
+        components.disk_space = "low"
 
     # IP ban state
     if download_worker and download_worker.ip_ban_breaker:
@@ -440,13 +449,7 @@ async def health_check() -> HealthResponse:
     uptime = int(time.time() - startup_time) if startup_time else 0
 
     # Determine overall status
-    status = "healthy"
-    if (
-        "error" in components.database
-        or "unreachable" in components.pot_provider
-        or components.disk_space == "low"
-    ):
-        status = "degraded"
+    status = "healthy" if database_ok and pot_server_ok and disk_ok else "degraded"
 
     return HealthResponse(
         status=status,

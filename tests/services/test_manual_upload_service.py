@@ -198,12 +198,13 @@ async def test_manual_upload_metadata_cached_on_failure(tmp_path: Path):
     upload = UploadFile(filename="test.mp4", file=io.BytesIO(content))
     upload.size = len(content)
 
-    with pytest.raises(ManualUploadError):
-        await service.handle_upload(
-            video_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            uploaded_file=upload,
-            manual_metadata=None,
-        )
+    try:
+        with pytest.raises(ManualUploadError, match="Transcode failed"):
+            await service.handle_upload(
+                video_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                uploaded_file=upload,
+                manual_metadata=None,
+            )
 
         video_resource = await db.get_video_resource("dQw4w9WgXcQ")
         assert video_resource is not None
@@ -211,7 +212,7 @@ async def test_manual_upload_metadata_cached_on_failure(tmp_path: Path):
         assert video_resource.video_info.title == "Test Title"
         assert video_resource.video_info.author == "Test Author"
         assert video_resource.video_info.duration == 123
-
+    finally:
         await db.disconnect()
 
 

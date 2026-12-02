@@ -67,6 +67,12 @@ class CallbackService:
         finally:
             self._in_flight_task_ids.discard(task.id)
 
+    async def send_cached_callback(self, task_id: str) -> None:
+        """Dispatch the persisted cache-hit callback after the HTTP response."""
+        task = await self.db.get_task(task_id)
+        if task is not None and task.callback_status == CallbackStatus.PENDING:
+            await self.send_callback(task)
+
     async def recover_pending_callbacks(
         self, max_age_days: int = 7, limit: int = 100
     ) -> int:
@@ -75,7 +81,7 @@ class CallbackService:
         )
         cursor = await self.db.execute(
             """
-            SELECT * FROM tasks
+            SELECT id FROM tasks
             WHERE status IN ('completed', 'failed')
               AND callback_url IS NOT NULL AND callback_url != ''
               AND callback_status = 'pending'
@@ -88,17 +94,24 @@ class CallbackService:
         rows = await cursor.fetchall()
         processed = 0
         for row in rows:
-            task = self.db._row_to_task(row)
-            if task.id in self._in_flight_task_ids:
+            task_id = row["id"]
+            if task_id in self._in_flight_task_ids:
                 continue
-            processed += 1
+            self._in_flight_task_ids.add(task_id)
             try:
-                await self.send_callback(task)
+                # Another sender may have finished since we fetched the batch.
+                task = await self.db.get_task(task_id)
+                if task is None or task.callback_status != CallbackStatus.PENDING:
+                    continue
+                processed += 1
+                await self._send_callback(task)
             except Exception as exc:
                 logger.error(
-                    f"Callback recovery failed for task {task.id}: "
+                    f"Callback recovery failed for task {task_id}: "
                     f"{type(exc).__name__}: {exc}"
                 )
+            finally:
+                self._in_flight_task_ids.discard(task_id)
         return processed
 
     async def _send_callback(self, task: Task) -> bool:

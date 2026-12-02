@@ -8,7 +8,7 @@ import asyncio
 from typing import Annotated, Optional
 
 import aiosqlite
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 
 from src.api.deps import ApiKeyDep
@@ -22,8 +22,9 @@ from src.api.schemas import (
     VideoNotDownloadableErrorResponse,
 )
 from src.db.models import TaskStatus
+from src.services.callback_service import CallbackService
 from src.services.file_service import FileService, FileOperationError
-from src.services.task_service import TaskService, VideoNotDownloadableError
+from src.services.task_service import CallbackConflictError, TaskService, VideoNotDownloadableError
 from src.utils.helpers import sanitize_filename
 from src.utils.logger import logger
 
@@ -35,19 +36,19 @@ router = APIRouter(prefix="/api/v1", tags=["Tasks"])
 # Service dependencies - these will be set during app startup
 _task_service: Optional[TaskService] = None
 _file_service: Optional[FileService] = None
+_callback_service: Optional[CallbackService] = None
 
 
-def set_services(task_service: TaskService, file_service: FileService) -> None:
-    """
-    Set service instances for dependency injection.
-
-    Args:
-        task_service: Task service instance.
-        file_service: File service instance.
-    """
-    global _task_service, _file_service
+def set_services(
+    task_service: TaskService,
+    file_service: FileService,
+    callback_service: Optional[CallbackService] = None,
+) -> None:
+    """Set the shared services during application startup."""
+    global _task_service, _file_service, _callback_service
     _task_service = task_service
     _file_service = file_service
+    _callback_service = callback_service
 
 
 def get_task_service() -> TaskService:
@@ -80,6 +81,7 @@ FileServiceDep = Annotated[FileService, Depends(get_file_service)]
         400: {"model": ErrorResponse, "description": "Invalid request"},
         401: {"model": ErrorResponse, "description": "Unauthorized"},
         403: {"model": ErrorResponse, "description": "Forbidden"},
+        409: {"description": "The active task cannot accept the requested webhook"},
         422: {
             # 422 在这个端点有两个互不相关的触发源，body 形态不同：
             # 1. precheck 判定视频不可下载：{"detail": {error_code, message, video_id}}
@@ -100,6 +102,7 @@ async def create_task(
     request: CreateTaskRequest,
     _: ApiKeyDep,
     task_service: TaskServiceDep,
+    background_tasks: BackgroundTasks,
 ) -> TaskResponse:
     """
     Create a new download task.
@@ -109,6 +112,10 @@ async def create_task(
     """
     try:
         response = await task_service.create_task(request)
+        if response.cache_hit and response.task_id is not None:
+            if _callback_service is None:
+                raise RuntimeError("Callback service not initialized")
+            background_tasks.add_task(_callback_service.send_cached_callback, response.task_id)
 
         # If task already existed, return 200 instead of 201
         if response.message == "Task already exists":
@@ -121,6 +128,8 @@ async def create_task(
 
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except CallbackConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
     except VideoNotDownloadableError as e:
         # 前置检查明确判定视频不可下载（直播/预约首播/不可用/私享/地区限制）
         logger.warning(

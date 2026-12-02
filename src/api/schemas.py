@@ -30,7 +30,7 @@ class CreateTaskRequest(BaseModel):
     )
     callback_url: Optional[HttpUrl] = Field(
         default=None,
-        description="Webhook URL for completion callback",
+        description="Webhook URL for completed or failed tasks, including cache hits",
     )
     callback_secret: Optional[str] = Field(
         default=None,
@@ -146,13 +146,13 @@ class TaskResponse(BaseModel):
     """Response schema for task details."""
 
     task_id: Optional[str] = Field(
-        None, description="Task ID (null for cache hits)"
+        None, description="Task ID (null for cache hits without a webhook)"
     )
     status: TaskStatus
     video_id: str
     video_url: Optional[str] = None
     priority: Optional[TaskPriority] = Field(
-        None, description="Task priority (null for cache hits)"
+        None, description="Task priority (null for cache hits without a webhook)"
     )
     video_info: Optional[VideoInfoResponse] = None
     files: Optional[FilesResponse] = None
@@ -161,7 +161,7 @@ class TaskResponse(BaseModel):
     # Cache hit indicator
     cache_hit: bool = Field(
         default=False,
-        description="True if response is from cache (no task created)",
+        description="True if all requested resources were served from cache",
     )
 
     # Request mode (what was requested)
@@ -248,7 +248,7 @@ class HealthResponse(BaseModel):
 
 
 class CallbackPayload(BaseModel):
-    """Webhook callback payload."""
+    """Wire payload for completed or failed tasks, including null optional fields."""
 
     task_id: str
     status: TaskStatus
