@@ -30,6 +30,11 @@ class TestExtractVideoId:
             ("https://www.youtube.com/embed/dQw4w9WgXcQ", "dQw4w9WgXcQ"),
             # Shorts format
             ("https://www.youtube.com/shorts/dQw4w9WgXcQ", "dQw4w9WgXcQ"),
+            # Formats using path IDs and raw IDs
+            ("https://www.youtube.com/v/Abcdefg-_01", "Abcdefg-_01"),
+            ("https://www.youtube.com/live/Abcdefg-_01", "Abcdefg-_01"),
+            ("https://www.youtube-nocookie.com/embed/Abcdefg-_01", "Abcdefg-_01"),
+            ("Abcdefg-_01", "Abcdefg-_01"),
             # With additional parameters
             (
                 "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10",
@@ -47,6 +52,18 @@ class TestExtractVideoId:
         """Test extraction from valid YouTube URLs."""
         assert extract_video_id(url) == expected
 
+    def test_watch_with_path_parameter_uses_v(self) -> None:
+        url = "https://www.youtube.com/watch;source?next=/Abcdefg-_01&v=abcdefghijk"
+        assert extract_video_id(url) == "abcdefghijk"
+
+    @pytest.mark.parametrize("query", ["v=abcdefghijk/", "next=/Abcdefg-_01&v=abcdefghijk/"])
+    def test_watch_with_path_parameter_rejects_invalid_v(self, query: str) -> None:
+        assert extract_video_id(f"https://www.youtube.com/watch;source?{query}") is None
+
+    @pytest.mark.parametrize("suffix", ["/", "///", "//?si=share"])
+    def test_short_url_ignores_trailing_slashes(self, suffix: str) -> None:
+        assert extract_video_id(f"https://youtu.be/abcdefghijk{suffix}") == "abcdefghijk"
+
     @pytest.mark.parametrize(
         "url",
         [
@@ -55,10 +72,25 @@ class TestExtractVideoId:
             "https://youtube.com/",
             "https://youtube.com/watch",
             "not a url",
-            # NOTE: "invalid" (7 chars) is returned as-is by extract_video_id
-            # because the /watch?v= path does not validate video ID length.
-            # Only the regex fallback enforces the 11-char constraint.
             "https://www.youtube.com/watch?v=",
+            "https://www.youtube.com/watch?v=abcdefghijk/",
+            "https://www.youtube.com/watch?v=abcdefghij",
+            "https://www.youtube.com/watch?v=abcdefghijkl",
+            "https://www.youtube.com/watch?v=abcdefghij!",
+            "https://www.youtube.com/watch?v=abcdefghijk%0A",
+            "https://www.youtube.com/watch?next=/abcdefghijk",
+            "https://youtu.be/",
+            "https://youtu.be/abcdefghij/",
+            "https://youtu.be/abcdefghijkl/",
+            "https://youtu.be/abcdefghij!/",
+            "https://youtu.be/abcdefghijk/extra/",
+            "https://youtu.be/abcdefghijk/;extra",
+            "https://youtu.be//abcdefghijk/",
+            "https://www.youtube.com/embed/abcdefghij",
+            "https://www.youtube.com/v/abcdefghijkl",
+            "https://www.youtube.com/shorts/abcdefghij!",
+            "https://www.youtube.com/live/short?next=/abcdefghijk",
+            "abcdefghijk\n",
         ],
     )
     def test_invalid_urls(self, url: str) -> None:

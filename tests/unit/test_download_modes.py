@@ -110,7 +110,7 @@ class TestTaskServiceModes:
     async def test_create_task_transcript_only_mode(self, task_service: TaskService):
         """Create task with transcript-only mode."""
         request = CreateTaskRequest(
-            video_url="https://www.youtube.com/watch?v=test123456",
+            video_url="https://www.youtube.com/watch?v=test1234567",
             include_audio=False,
             include_transcript=True,
         )
@@ -125,7 +125,7 @@ class TestTaskServiceModes:
     async def test_create_task_audio_only_mode(self, task_service: TaskService):
         """Create task with audio-only mode."""
         request = CreateTaskRequest(
-            video_url="https://www.youtube.com/watch?v=audio12345",
+            video_url="https://www.youtube.com/watch?v=audio123456",
             include_audio=True,
             include_transcript=False,
         )
@@ -160,7 +160,7 @@ class TestResourceCaching:
         temp_dir: Path,
     ):
         """Test cache hit when all requested resources already exist."""
-        video_id = "cachetest123"
+        video_id = "cachetst123"
 
         # Create video resource
         await test_db.get_or_create_video_resource(video_id)
@@ -233,7 +233,7 @@ class TestResourceCaching:
         temp_dir: Path,
     ):
         """Test partial cache hit when only audio exists."""
-        video_id = "partialtest1"
+        video_id = "partialtst1"
 
         # Create video resource
         await test_db.get_or_create_video_resource(video_id)
@@ -281,7 +281,7 @@ class TestResourceCaching:
         temp_dir: Path,
     ):
         """Test cache hit when requesting only audio and audio exists."""
-        video_id = "audioonlytest"
+        video_id = "audonlytest"
 
         # Create video resource
         await test_db.get_or_create_video_resource(video_id)
@@ -330,7 +330,7 @@ class TestResourceCaching:
         temp_dir: Path,
     ):
         """Test that stale file records (file deleted) are cleaned up."""
-        video_id = "stalefile123"
+        video_id = "stalefil123"
 
         # Create video resource
         await test_db.get_or_create_video_resource(video_id)
@@ -732,7 +732,7 @@ class TestResponseFormat:
     ):
         """Pending task response should include request mode."""
         request = CreateTaskRequest(
-            video_url="https://www.youtube.com/watch?v=resp123456",
+            video_url="https://www.youtube.com/watch?v=resp1234567",
             include_audio=False,
             include_transcript=True,
         )
@@ -751,7 +751,7 @@ class TestResponseFormat:
         """Completed task response should include result info."""
         # Create task
         request = CreateTaskRequest(
-            video_url="https://www.youtube.com/watch?v=comp123456",
+            video_url="https://www.youtube.com/watch?v=comp1234567",
             include_audio=True,
             include_transcript=True,
         )

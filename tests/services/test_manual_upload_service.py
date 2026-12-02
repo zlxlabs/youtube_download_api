@@ -226,13 +226,13 @@ async def test_manual_upload_quality_audio_returns_409(tmp_path: Path):
     files = FileService(db, settings)
     source = tmp_path / "prior.m4a"
     source.write_bytes(b"prior")
-    await files.create_file_record("vid123", FileType.AUDIO, source, quality="128")
+    await files.create_file_record("video000123", FileType.AUDIO, source, quality="128")
     service = ManualUploadService(db, files, DummyTranscodeService(), MagicMock(), settings)
     upload = UploadFile(filename="next.mp4", file=io.BytesIO(b"new"))
     upload.size = 3
     with pytest.raises(AudioAlreadyExistsError):
-        await service.handle_upload("https://www.youtube.com/watch?v=vid123", upload)
-    rows = [row for row in await db.get_files_by_video("vid123") if row.file_type == FileType.AUDIO]
+        await service.handle_upload("https://www.youtube.com/watch?v=video000123", upload)
+    rows = [row for row in await db.get_files_by_video("video000123") if row.file_type == FileType.AUDIO]
     assert len(rows) == 1 and rows[0].quality == "128"
     await db.disconnect()
 
@@ -246,7 +246,7 @@ async def test_concurrent_manual_uploads_arbitrate_in_sqlite(tmp_path: Path):
     db = Database(settings.db_path)
     await db.connect()
     files = FileService(db, settings)
-    await db.execute("INSERT INTO video_resources (video_id) VALUES ('vid123')")
+    await db.execute("INSERT INTO video_resources (video_id) VALUES ('video000123')")
     manager = MagicMock()
     manager.get_metadata = AsyncMock(return_value={})
     service = ManualUploadService(db, files, DummyTranscodeService(), manager, settings)
@@ -268,11 +268,11 @@ async def test_concurrent_manual_uploads_arbitrate_in_sqlite(tmp_path: Path):
     for upload in uploads:
         upload.size = 4
     results = await asyncio.gather(*(
-        service.handle_upload("https://www.youtube.com/watch?v=vid123", upload)
+        service.handle_upload("https://www.youtube.com/watch?v=video000123", upload)
         for upload in uploads
     ), return_exceptions=True)
     assert sum(isinstance(result, AudioAlreadyExistsError) for result in results) == 1
-    rows = [row for row in await db.get_files_by_video("vid123") if row.file_type == FileType.AUDIO]
+    rows = [row for row in await db.get_files_by_video("video000123") if row.file_type == FileType.AUDIO]
     assert len(rows) == 1
     assert len(list(settings.audio_dir.iterdir())) == 1
     await db.disconnect()
