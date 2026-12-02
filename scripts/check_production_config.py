@@ -7,9 +7,13 @@
 
 import asyncio
 import os
+import re
 import sys
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import urlsplit
+
+from dotenv.parser import parse_stream
 
 # 添加 src 目录到 Python 路径
 project_root = Path(__file__).parent.parent
@@ -26,7 +30,7 @@ except ImportError:
 class ProductionConfigChecker:
     """生产环境配置检查器"""
 
-    def __init__(self, env_file: str = "docker/.env"):
+    def __init__(self, env_file: str = ".env"):
         """初始化检查器"""
         self.env_file = Path(env_file)
         self.config = {}
@@ -46,7 +50,21 @@ class ProductionConfigChecker:
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
                     key, value = line.split("=", 1)
-                    self.config[key.strip()] = value.strip()
+                    key = key.strip()
+                    if key != "POT_PORT":
+                        self.config[key] = value.strip()
+
+            # POT_PORT 只由 dotenv 解析；错误绑定没有 key，须用原文识别赋值。
+            f.seek(0)
+            for binding in parse_stream(f):
+                if binding.error and re.match(
+                    r"\s*(?:export[^\S\r\n]+)?(?:POT_PORT|'POT_PORT')[^\S\r\n]*=",
+                    binding.original.string,
+                ):
+                    print("POT_PORT 必须是 1 到 65535 的十进制端口（.env 赋值语法错误）")
+                    sys.exit(1)
+                if binding.key == "POT_PORT" and binding.value is not None:
+                    self.config["POT_PORT"] = binding.value
 
         print(f"✓ 已加载 {len(self.config)} 个配置项\n")
 
@@ -77,9 +95,27 @@ class ProductionConfigChecker:
             print("   3. 防火墙允许 4416 端口通信")
 
         # 尝试连接
-        print(f"\n🔍 测试连接 {pot_url}/health ...")
         try:
-            response = httpx.get(f"{pot_url}/health", timeout=10.0)
+            # 本脚本在宿主机运行，Compose 服务名通过发布端口访问。
+            is_compose_service = urlsplit(pot_url).hostname == "pot-provider"
+            probe_url = f"{pot_url}/ping"
+            if is_compose_service:
+                pot_port = (self.config.get("POT_PORT") or "4416").lstrip("0")
+                if not (
+                    pot_port.isascii() and pot_port.isdecimal()
+                    and len(pot_port) <= 5 and int(pot_port) <= 65535
+                ):
+                    issue = "POT_PORT 必须是 1 到 65535 的十进制端口"
+                    self.issues.append(issue)
+                    print(issue)
+                    return False
+                probe_url = f"http://127.0.0.1:{pot_port}/ping"
+                print(f"Compose 容器内地址为 {pot_url}；宿主机改探 {probe_url}")
+
+            print(f"\n测试连接 {probe_url} ...")
+            response = httpx.get(
+                probe_url, timeout=10.0, trust_env=not is_compose_service
+            )
             if response.status_code == 200:
                 print(f"✅ PO Token 服务连接成功 (HTTP {response.status_code})")
                 print(f"   响应内容: {response.text[:100]}")
@@ -100,7 +136,7 @@ class ProductionConfigChecker:
             print("   3. 网络不通（防火墙/路由问题）")
             print("\n排查步骤:")
             print(f"   # 从 YouTube API 容器内测试")
-            print(f"   docker exec youtube-api curl -v {pot_url}/health")
+            print(f"   docker exec youtube-api curl -v {pot_url}/ping")
             return False
         except httpx.ConnectError as e:
             self.issues.append(f"无法连接到 PO Token 服务: {e}")
@@ -400,7 +436,7 @@ class ProductionConfigChecker:
                 (
                     "2. 增加任务间隔时间",
                     [
-                        "编辑 docker/.env 文件",
+                        "编辑仓库根目录的 .env 文件",
                         "修改: TASK_INTERVAL_MIN=600",
                         "修改: TASK_INTERVAL_MAX=1800",
                         "重启服务应用配置",
@@ -416,7 +452,7 @@ class ProductionConfigChecker:
                     [
                         "检查 pot-provider 容器状态: docker ps | grep pot",
                         "查看 pot-provider 日志: docker logs pot-provider",
-                        "从容器内测试连接: docker exec youtube-api curl -v <POT_URL>/health",
+                        "从容器内测试连接: docker exec youtube-api curl -v <POT_URL>/ping",
                         "如果连接失败，检查网络配置和防火墙",
                     ],
                 )
@@ -510,7 +546,7 @@ class ProductionConfigChecker:
 def main():
     """主函数"""
     # 检查是否指定了配置文件
-    env_file = "docker/.env" if len(sys.argv) < 2 else sys.argv[1]
+    env_file = ".env" if len(sys.argv) < 2 else sys.argv[1]
 
     checker = ProductionConfigChecker(env_file)
     exit_code = checker.run()

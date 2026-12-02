@@ -89,14 +89,6 @@ class TranscodeService:
         suffix = file_path.suffix.lower()
         return suffix in self.SUPPORTED_VIDEO_FORMATS or suffix in self.SUPPORTED_AUDIO_FORMATS
 
-    def get_format_type(self, file_path: Path) -> Optional[str]:
-        suffix = file_path.suffix.lower()
-        if suffix in self.SUPPORTED_VIDEO_FORMATS:
-            return "video"
-        if suffix in self.SUPPORTED_AUDIO_FORMATS:
-            return "audio"
-        return None
-
     @staticmethod
     def _run_command_sync(cmd: list[str], timeout: int) -> tuple[int, bytes, bytes]:
         try:
@@ -366,33 +358,6 @@ class TranscodeService:
             except OSError as e:
                 logger.warning(f"Failed to remove partial output {output_file}: {e}")
 
-    async def _get_audio_bitrate(self, file_path: Path) -> Optional[int]:
-        try:
-            cmd = [
-                "ffprobe",
-                "-v", "error",
-                "-select_streams", "a:0",
-                "-show_entries", "stream=bit_rate",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                str(file_path),
-            ]
-            returncode, stdout, _ = await self._run_command(
-                cmd,
-                timeout=10,
-                log_fallback="Async subprocess not supported, falling back to sync ffprobe",
-            )
-
-            if returncode == 0:
-                bitrate_str = stdout.decode().strip()
-                if bitrate_str and bitrate_str != "N/A":
-                    bitrate_bps = int(bitrate_str)
-                    return bitrate_bps // 1000
-
-        except Exception as e:
-            logger.debug(f"Failed to get bitrate: {e}")
-
-        return None
-
     async def _get_audio_codec(self, file_path: Path) -> Optional[str]:
         try:
             cmd = [
@@ -414,47 +379,3 @@ class TranscodeService:
         except Exception as e:
             logger.debug(f"Failed to get codec: {e}")
         return None
-
-    async def extract_audio_metadata(self, file_path: Path) -> dict:
-        try:
-            cmd = [
-                "ffprobe",
-                "-v", "error",
-                "-show_entries", "format=duration,bit_rate:stream=codec_name,bit_rate",
-                "-of", "json",
-                str(file_path),
-            ]
-            returncode, stdout, _ = await self._run_command(
-                cmd,
-                timeout=10,
-                log_fallback="Async subprocess not supported, falling back to sync ffprobe",
-            )
-
-            if returncode == 0:
-                import json
-
-                data = json.loads(stdout.decode())
-
-                duration = None
-                if "format" in data and "duration" in data["format"]:
-                    try:
-                        duration = int(float(data["format"]["duration"]))
-                    except (ValueError, TypeError):
-                        pass
-
-                bitrate = None
-                if "format" in data and "bit_rate" in data["format"]:
-                    try:
-                        bitrate = int(data["format"]["bit_rate"]) // 1000
-                    except (ValueError, TypeError):
-                        pass
-
-                return {
-                    "duration": duration,
-                    "bitrate": bitrate,
-                }
-
-        except Exception as e:
-            logger.warning(f"Failed to extract metadata: {e}")
-
-        return {}

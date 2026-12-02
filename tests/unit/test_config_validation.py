@@ -5,8 +5,10 @@ Verifies that cross-field configuration validation correctly
 detects contradictory or suspicious configurations.
 """
 
+import os
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -30,6 +32,17 @@ def _make_settings(**overrides) -> Settings:
     }
     defaults.update(overrides)
     return Settings(_env_file=None, **defaults)
+
+
+def test_env_example_port_matches_base_url(monkeypatch):
+    for name in os.environ:
+        if name.upper() in {"PORT", "BASE_URL"}:
+            monkeypatch.delenv(name)
+
+    example = Path(__file__).resolve().parents[2] / ".env.example"
+    settings = Settings(_env_file=example)
+
+    assert settings.port == urlsplit(settings.base_url).port == 8000
 
 
 class TestConfigValidation:

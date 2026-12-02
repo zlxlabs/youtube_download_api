@@ -321,6 +321,14 @@ class Settings(BaseSettings):
         description="Maximum play ratio of video duration (default: 40%)",
     )
 
+    @field_validator("pot_server_url")
+    @classmethod
+    def normalize_pot_server_url(cls, url: str) -> str:
+        if "<" in url or ">" in url:
+            # An unexpanded template is not a provider address.
+            return ""
+        return url
+
     @field_validator("cdp_watch_duration_max")
     @classmethod
     def validate_cdp_watch_duration_max(cls, v: int, info) -> int:

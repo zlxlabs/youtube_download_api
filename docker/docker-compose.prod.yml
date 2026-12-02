@@ -12,7 +12,9 @@ services:
     environment:
       - TZ=Asia/Shanghai
     env_file:
-      - .env
+      - ../.env
+      - path: ../ops.env
+        required: false
     ulimits:
       nofile:
         soft: 65536
