@@ -4,7 +4,6 @@
 处理人工上传音频文件的完整流程：验证、转码、存储、元数据管理。
 """
 
-import re
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -19,7 +18,7 @@ from src.db.models import FileType, VideoInfo, VideoResource
 from src.downloaders.manager import DownloaderManager
 from src.services.file_service import AssetAlreadyExistsError, FileService
 from src.services.transcode_service import TranscodeError, TranscodeService
-from src.utils.helpers import extract_video_id, sanitize_filename as sanitize_filename_util
+from src.utils.helpers import extract_video_id
 from src.utils.logger import logger
 
 
@@ -56,8 +55,6 @@ class ManualUploadService:
 
     协调文件上传、转码、元数据解析和存储的完整流程。
     """
-
-    ILLEGAL_CHARS_PATTERN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
     def __init__(
         self,
@@ -163,30 +160,6 @@ class ManualUploadService:
                 result.thumbnail = manual_metadata["thumbnail"]
 
         return result
-
-    @staticmethod
-    def sanitize_filename(filename: str, max_length: int = 100) -> str:
-        """
-        清理文件名，使用字节长度限制避免"文件名过长"错误。
-
-        Args:
-            filename: 原始文件名（可能包含扩展名）
-            max_length: 最大字节长度（默认100字节）
-
-        Returns:
-            str: 清理后的文件名
-        """
-        path = Path(filename)
-        name = path.stem
-        ext = path.suffix
-
-        # 使用通用的 sanitize_filename 函数（按字节长度限制）
-        name = sanitize_filename_util(name, max_bytes=max_length)
-
-        if not name:
-            name = "uploaded_file"
-
-        return f"{name}{ext}"
 
     def _get_allowed_formats(self) -> set[str]:
         formats: set[str] = set()
