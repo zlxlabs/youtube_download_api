@@ -50,6 +50,34 @@ async def webhook_app(monkeypatch, tmp_path):
         await db.disconnect()
 
 
+async def test_two_argument_set_services_clears_callback_service(webhook_app, monkeypatch, tmp_path):
+    client, db, files, tasks, callbacks, outbound = webhook_app
+    monkeypatch.setattr(routes, "_file_service", None)
+    assert routes._callback_service is callbacks
+    routes.set_services(tasks, files)
+    assert routes._callback_service is None
+
+    await db.get_or_create_video_resource(VIDEO_ID)
+    transcript = tmp_path / "captions.json"
+    transcript.write_bytes(b"[]")
+    await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
+    request = {"video_url": VIDEO_URL, "include_audio": False}
+    cached = await client.post("/api/v1/tasks", json=request)
+    assert cached.status_code == 201
+    assert cached.json()["cache_hit"] is True
+
+    errors = []
+    sink_id = routes.logger.add(lambda message: errors.append(message.record["message"]), level="ERROR")
+    try:
+        response = await client.post("/api/v1/tasks", json={**request, "callback_url": CALLBACK_URL})
+    finally:
+        routes.logger.remove(sink_id)
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Internal server error"}
+    assert any("Callback service not initialized" in error for error in errors)
+    assert not outbound
+
+
 async def test_cached_request_sends_signed_webhook_without_queueing_download(webhook_app, tmp_path):
     client, db, files, tasks, callbacks, outbound = webhook_app
     await db.get_or_create_video_resource(VIDEO_ID)

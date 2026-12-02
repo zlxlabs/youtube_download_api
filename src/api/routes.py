@@ -40,7 +40,9 @@ _callback_service: Optional[CallbackService] = None
 
 
 def set_services(
-    task_service: TaskService, file_service: FileService, callback_service: CallbackService
+    task_service: TaskService,
+    file_service: FileService,
+    callback_service: Optional[CallbackService] = None,
 ) -> None:
     """Set the shared services during application startup."""
     global _task_service, _file_service, _callback_service
