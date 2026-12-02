@@ -167,8 +167,9 @@ async def stack(test_db, tmp_path: Path):
     real_async_client = httpx.AsyncClient
 
     def _service_client_factory(*args, **kwargs):
-        kwargs.pop("transport", None)
-        return real_async_client(transport=httpx.MockTransport(fake.handle), **kwargs)
+        # 服务夹具的构造器替身只在调用方没指定 transport 时注入默认假传输层。
+        kwargs.setdefault("transport", httpx.MockTransport(fake.handle))
+        return real_async_client(*args, **kwargs)
 
     service_patcher = patch(
         "src.services.tikhub_service.httpx.AsyncClient", _service_client_factory
