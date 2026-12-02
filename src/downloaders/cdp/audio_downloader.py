@@ -26,6 +26,7 @@ from src.config import Settings
 from src.core.downloader import YtDlpLogger
 from src.db.models import ErrorCode
 from src.downloaders.cdp.models import AudioInfo, ExtractedInfo, SubtitleInfo
+from src.downloaders.cdp.range_chunk import merged_size_matches, write_range_chunk
 from src.downloaders.cdp.subtitle_fetcher import fetch_subtitle, sort_subtitle_tracks
 from src.downloaders.exceptions import DownloaderError
 from src.services.transcode_service import TranscodeService, TranscodeError
@@ -1467,23 +1468,7 @@ class AudioDownloader:
                                 stop_fallback=True,
                             )
 
-                        if response.status_code not in (200, 206):
-                            raise DownloaderError(
-                                message=f"HTTP {response.status_code} for chunk {chunk_idx}",
-                                error_code=ErrorCode.CDP_DOWNLOAD_FAILED,
-                                downloader=self.downloader_name,
-                                http_status_code=response.status_code,
-                            )
-
-                        # 流式写入分片文件
-                        bytes_written = 0
-                        with part_file.open("wb") as f:
-                            for chunk_data in response.iter_content(chunk_size=8192):
-                                if chunk_data:
-                                    f.write(chunk_data)
-                                    bytes_written += len(chunk_data)
-
-                        return bytes_written
+                        return write_range_chunk(response, part_file, start, end, self.downloader_name)
                     finally:
                         response.close()
 
@@ -1586,11 +1571,8 @@ class AudioDownloader:
 
             # 校验文件大小
             final_size = target_path.stat().st_size
-            if final_size < expected_size * 0.95:
-                logger.warning(
-                    f"[{self.downloader_name}] Multipart size mismatch: "
-                    f"got {final_size}, expected {expected_size}"
-                )
+            if not merged_size_matches(final_size, expected_size, self.downloader_name):
+                self._safe_unlink(target_path, "multipart merged output file")
                 return False
 
             logger.info(

@@ -1,4 +1,5 @@
 # Repository Guidelines
+risk-tier: internal
 
 risk-tier: internal
 

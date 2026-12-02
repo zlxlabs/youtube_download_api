@@ -20,26 +20,239 @@ CDP 分片多线程下载测试脚本。
    uv run python tests/downloaders/cdp/test_cdp_multipart.py
 """
 
-import pytest
-pytestmark = pytest.mark.requires_external
-
-
 import asyncio
 import os
 import sys
 import time
+from collections import Counter, defaultdict
 from pathlib import Path
+from unittest.mock import MagicMock, Mock
+
+import pytest
+from curl_cffi import requests as curl_requests
 
 # 添加项目根目录到 sys.path
 project_root = Path(__file__).parent.parent.parent.parent
 sys.path.insert(0, str(project_root))
 
 from src.config import get_settings
+from src.db.models import ErrorCode
 from src.downloaders.cdp import CDPDownloader
+from src.downloaders.cdp.audio_downloader import AudioDownloader
+from src.downloaders.exceptions import DownloaderError
 from src.utils.logger import logger
 
 
+_SOURCE = bytes(range(200))
+
+
+@pytest.fixture
+def multipart(tmp_path, monkeypatch):
+    """固定分片以核对实际 HTTP Range；仅移除时钟等待，不替换线程。"""
+    downloader = AudioDownloader(MagicMock(cdp_multipart_chunks=1))
+    monkeypatch.setattr(downloader, "_calculate_dynamic_chunks", lambda _: [(0, 0, 99), (1, 100, 199)])
+    sleep = asyncio.sleep
+
+    async def yield_without_delay(_):
+        await sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", yield_without_delay)
+    target = tmp_path / "audio.webm"
+
+    def download():
+        return asyncio.run(downloader._download_with_curl_cffi_multipart(
+            "https://example.test/audio", target, len(_SOURCE), {}
+        ))
+
+    return target, download
+
+
+@pytest.fixture
+def http(monkeypatch):
+    def install(respond):
+        calls = Counter()
+        responses = defaultdict(list)
+
+        def get(url, *, headers, stream, **kwargs):
+            assert url == "https://example.test/audio" and stream is True
+            request_range = headers["Range"]
+            calls[request_range] += 1
+            start, end = {"bytes=0-99": (0, 99), "bytes=100-199": (100, 199)}[request_range]
+            status, headers, body = respond(start, end)
+            response = Mock(status_code=status, headers=curl_requests.Headers(headers))
+            response.iter_content.return_value = iter((body[:20], b"", body[20:]))
+            responses[request_range].append(response)
+            return response
+
+        monkeypatch.setattr(curl_requests, "get", get)
+        return calls, responses
+
+    return install
+
+
+def _partial(start, end):
+    return 206, {"content-range": f"bytes {start}-{end}/{len(_SOURCE)}"}, _SOURCE[start:end + 1]
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "ignored",
+        "wrong-status",
+        "wrong-start",
+        "wrong-end",
+        "missing",
+        "malformed",
+        "total-equals-end",
+        "total-less-than-end",
+    ],
+)
+def test_multipart_rejects_unmatched_range_before_writing(multipart, http, monkeypatch, defect):
+    target, download = multipart
+
+    def respond(start, end):
+        status, headers, body = _partial(start, end)
+        if defect == "ignored":
+            return 200, {}, _SOURCE
+        if defect == "wrong-status":
+            return 200, headers, body
+        bad_header = {
+            "wrong-start": {"Content-Range": f"bytes {start + 1}-{end}/200"},
+            "wrong-end": {"Content-Range": f"bytes {start}-{end - 1}/200"},
+            "missing": {},
+            "malformed": {"Content-Range": f"bytes {start}-{end}/not-a-size"},
+            # RFC 9110 14.4：数字型完整长度 <= 末字节位置时 Content-Range 无效。
+            "total-equals-end": {"Content-Range": f"bytes {start}-{end}/{end}"},
+            "total-less-than-end": {"Content-Range": f"bytes {start}-{end}/{end - 49}"},
+        }[defect]
+        return status, bad_header, body
+
+    opened = Mock(wraps=Path.open)
+    monkeypatch.setattr(Path, "open", lambda path, *args, **kwargs: opened(path, *args, **kwargs))
+    calls, responses = http(respond)
+
+    with pytest.raises(DownloaderError, match="content_range_mismatch") as exc_info:
+        download()
+
+    assert exc_info.value.error_code == ErrorCode.CDP_DOWNLOAD_FAILED
+    assert calls["bytes=0-99"] == 3  # 持续不合规用尽既有尝试次数
+    opened.assert_not_called()
+    for response in responses["bytes=0-99"]:
+        response.iter_content.assert_not_called()
+        response.close.assert_called_once_with()
+    assert not target.exists()
+    assert list(target.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("extra", [-1, 1], ids=["short", "long"])
+def test_multipart_rejects_wrong_body_size(multipart, http, extra):
+    target, download = multipart
+
+    def respond(start, end):
+        status, headers, body = _partial(start, end)
+        if start != 0:
+            # 若另一任务在取消前启动，不让其线程留下分片（取消窗口不在本卡范围内）。
+            return 200, {}, _SOURCE
+        return status, headers, body[:-1] if extra < 0 else body + b"!"
+
+    calls, responses = http(respond)
+    with pytest.raises(DownloaderError, match="content_range_mismatch: body length") as exc_info:
+        download()
+
+    assert exc_info.value.error_code == ErrorCode.CDP_DOWNLOAD_FAILED
+    assert calls["bytes=0-99"] == 3
+    for response in responses["bytes=0-99"]:
+        response.iter_content.assert_called_once_with(chunk_size=8192)
+        response.close.assert_called_once_with()
+    assert not target.exists()
+    assert list(target.parent.iterdir()) == []
+
+
+def test_multipart_merges_matching_ranges_byte_for_byte(multipart, http):
+    target, download = multipart
+    calls, _ = http(_partial)
+
+    assert download() is True
+    assert calls == {"bytes=0-99": 1, "bytes=100-199": 1}
+    assert target.read_bytes() == _SOURCE
+    assert list(target.parent.iterdir()) == [target]
+
+
+@pytest.mark.parametrize(
+    "content_range",
+    [
+        pytest.param(lambda start, end: f"bytes {start}-{end}/{end + 1}", id="total-after-end"),
+        pytest.param(lambda start, end: f"bytes {start}-{end}/*", id="star-total"),
+        pytest.param(lambda start, end: f"bytes {start:03d}-{end:03d}/{end + 1}", id="leading-zeros"),
+    ],
+)
+def test_multipart_accepts_valid_content_range_total(multipart, http, content_range):
+    """合法完整长度（大于末字节、星号、前导零）必须被接受并逐字节合并。"""
+    target, download = multipart
+    calls, _ = http(
+        lambda start, end: (
+            206,
+            {"Content-Range": content_range(start, end)},
+            _SOURCE[start:end + 1],
+        )
+    )
+
+    assert download() is True
+    assert calls == {"bytes=0-99": 1, "bytes=100-199": 1}
+    assert target.read_bytes() == _SOURCE
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_multipart_fails_when_server_reports_self_contradicting_total(multipart, http):
+    """服务端声明的完整长度不大于末字节时必须失败，且不产出合并产物。"""
+    target, download = multipart
+
+    def respond(start, end):
+        return 206, {"Content-Range": f"bytes {start}-{end}/{end}"}, _SOURCE[start:end + 1]
+
+    calls, responses = http(respond)
+    with pytest.raises(DownloaderError, match="content_range_mismatch") as exc_info:
+        download()
+
+    assert exc_info.value.error_code == ErrorCode.CDP_DOWNLOAD_FAILED
+    assert calls["bytes=0-99"] == 3
+    for response in responses["bytes=0-99"]:
+        response.iter_content.assert_not_called()
+        response.close.assert_called_once_with()
+    assert not target.exists()
+    assert list(target.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("size", [97, 103], ids=["short-within-old-tolerance", "long"])
+def test_multipart_discards_wrong_merged_size(multipart, http, monkeypatch, size):
+    target, download = multipart
+    calls, _ = http(_partial)
+    real_open = Path.open
+    warning = Mock(wraps=logger.warning)
+    monkeypatch.setattr(logger, "warning", warning)
+
+    def open_for_merge(path, mode, *args, **kwargs):
+        if mode == "rb" and path.suffix == ".part0":
+            # 模拟已通过响应校验的分片在合并前发生磁盘内容变化。
+            path.write_bytes(_SOURCE[:size])
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_for_merge)
+
+    assert download() is False
+    assert calls == {"bytes=0-99": 1, "bytes=100-199": 1}
+    warning.assert_any_call(f"[cdp] Multipart size mismatch: got {size + 100}, expected 200")
+    assert not target.exists()
+    assert list(target.parent.iterdir()) == []
+
+
+@pytest.mark.requires_external
+@pytest.mark.asyncio
 async def test_cdp_multipart_download():
+    assert await _run_cdp_multipart_download() is True
+
+
+async def _run_cdp_multipart_download():
     """测试 CDP 分片下载器（优化版：动态分片 + 并发控制）。"""
     # 测试视频 URL
     test_url = os.getenv(
@@ -163,7 +376,7 @@ async def test_cdp_multipart_download():
 def main():
     """主函数。"""
     try:
-        success = asyncio.run(test_cdp_multipart_download())
+        success = asyncio.run(_run_cdp_multipart_download())
     except KeyboardInterrupt:
         logger.info("Test interrupted by user")
         sys.exit(130)
