@@ -10,6 +10,7 @@ import os
 import sys
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import urlsplit
 
 # 添加 src 目录到 Python 路径
 project_root = Path(__file__).parent.parent
@@ -77,9 +78,19 @@ class ProductionConfigChecker:
             print("   3. 防火墙允许 4416 端口通信")
 
         # 尝试连接
-        print(f"\n🔍 测试连接 {pot_url}/ping ...")
         try:
-            response = httpx.get(f"{pot_url}/ping", timeout=10.0)
+            # 本脚本在宿主机运行，Compose 服务名通过发布端口访问。
+            is_compose_service = urlsplit(pot_url).hostname == "pot-provider"
+            probe_url = f"{pot_url}/ping"
+            if is_compose_service:
+                pot_port = self.config.get("POT_PORT") or "4416"
+                probe_url = f"http://127.0.0.1:{pot_port}/ping"
+                print(f"Compose 容器内地址为 {pot_url}；宿主机改探 {probe_url}")
+
+            print(f"\n测试连接 {probe_url} ...")
+            response = httpx.get(
+                probe_url, timeout=10.0, trust_env=not is_compose_service
+            )
             if response.status_code == 200:
                 print(f"✅ PO Token 服务连接成功 (HTTP {response.status_code})")
                 print(f"   响应内容: {response.text[:100]}")

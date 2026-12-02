@@ -7,8 +7,12 @@ Usage:
 """
 
 import os
+import socket
+import subprocess
 import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest.mock import MagicMock, patch
 
 # Fix Windows encoding
@@ -162,6 +166,69 @@ def test_pot_server_env_reaches_yt_dlp_only_for_configured_url(monkeypatch, tmp_
             assert provider_key not in opts["extractor_args"]
         else:
             assert opts["extractor_args"][provider_key] == expected
+
+
+def test_production_config_checker_probes_compose_pot_only_on_published_port(tmp_path: Path):
+    requests = []
+
+    class PingHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.command, self.path))
+            self.send_response(200 if self.path == "/ping" else 404)
+            self.end_headers()
+
+    root = Path(__file__).resolve().parents[2]
+    template = (root / ".env.example").read_text(encoding="utf-8")
+    env_file = tmp_path / ".env"
+    command = [
+        sys.executable, str(root / "scripts/check_production_config.py"), str(env_file)
+    ]
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.lower().endswith("_proxy")
+    }
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    with HTTPServer(("127.0.0.1", 0), PingHandler) as server, socket.socket() as closed_socket:
+        # Reserve a different port without listening, so the negative probe cannot succeed.
+        closed_socket.bind(("127.0.0.1", 0))
+        closed_port = closed_socket.getsockname()[1]
+        custom_url = f"http://127.0.0.1:{closed_port}"
+        env["POT_PORT"] = str(closed_port)
+        config = template.replace("POT_PORT=4416\n", f"POT_PORT={server.server_port}\n")
+        env_file.write_text(config, encoding="utf-8")
+
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            compose = subprocess.run(
+                command, cwd=tmp_path, env={**env, "HTTP_PROXY": custom_url},
+                capture_output=True, encoding="utf-8", timeout=20,
+            )
+            assert compose.returncode == 0, compose.stdout + compose.stderr
+            assert requests == [("GET", "/ping")]
+            assert (
+                "Compose 容器内地址为 http://pot-provider:4416；"
+                f"宿主机改探 http://127.0.0.1:{server.server_port}/ping"
+            ) in compose.stdout
+
+            env_file.write_text(
+                config.replace(
+                    "POT_SERVER_URL=http://pot-provider:4416\n", f"POT_SERVER_URL={custom_url}\n"
+                ),
+                encoding="utf-8",
+            )
+            custom = subprocess.run(
+                command, cwd=tmp_path, env={**env, "NO_PROXY": "*"},
+                capture_output=True, encoding="utf-8", timeout=20,
+            )
+            assert custom.returncode != 0, custom.stdout + custom.stderr
+            assert f"测试连接 {custom_url}/ping" in custom.stdout
+            assert "连接失败: ConnectError" in custom.stdout
+            assert requests == [("GET", "/ping")]
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 # ---------------------------------------------------------------------------
