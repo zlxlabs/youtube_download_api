@@ -7,7 +7,7 @@
 import asyncio
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import AbstractSet, Any, Dict, List, Optional
 
 from src.config import Settings
 from src.core.downloader import DownloadCancelledError
@@ -842,7 +842,9 @@ class DownloaderManager:
         video_id: str,
         priority: Optional[str] = None,
         force_refresh: bool = False,
-        raise_content_errors: bool = False,
+        raise_content_errors: bool | AbstractSet[ErrorCode] = False,
+        *,
+        raise_region_blocked_on_exhaustion: bool = False,
     ) -> Optional[dict]:
         """
         获取视频元数据（仅元数据，不下载资源）。
@@ -868,22 +870,18 @@ class DownloaderManager:
             video_id: YouTube 视频 ID
             priority: 自定义优先级（如 "ytdlp,tikhub"），默认使用 metadata_priority
             force_refresh: 强制刷新（跳过数据库缓存）
-            raise_content_errors: 为 True 时，若降级链中某个下载器抛出内容级终态错误
-                （见模块级 CONTENT_LEVEL_ERROR_CODES：VIDEO_UNAVAILABLE/VIDEO_PRIVATE/
-                VIDEO_LIVE_STREAM/VIDEO_AGE_RESTRICTED），立即将该 DownloaderError
-                向上抛出，不再尝试链上其余下载器。注意 VIDEO_REGION_BLOCKED 不在此列
-                （地区限制是下载器/出口位置相关的错误，不是视频客观状态，不应终止
-                降级链，详见 CONTENT_LEVEL_ERROR_CODES 的注释），遇到时按普通失败处理，
-                照常尝试链上下一个下载器。默认为 False，行为与此前完全一致（吞掉所有
-                下载器异常，全部失败时返回 None），因此除显式传参的调用点外，其余
-                调用点零影响。
+            raise_content_errors: False（默认）不立即抛出内容级错误；True 立即抛出
+                CONTENT_LEVEL_ERROR_CODES 中的所有错误；传入集合则只立即抛出两者的交集。
+                VIDEO_REGION_BLOCKED 与出口位置相关，不属于内容级终态，遇到时继续尝试下一个下载器。
+            raise_region_blocked_on_exhaustion: 全链未取得元数据，且所有实际尝试的下载器
+                均明确报告 VIDEO_REGION_BLOCKED 时，向上抛出该错误。默认不抛出。
 
         Returns:
             视频元数据字典，失败返回 None（force_refresh 命中数据库缓存的路径不受
             raise_content_errors 影响——缓存不是错误来源）
 
         Raises:
-            DownloaderError: 仅当 raise_content_errors=True 且遇到内容级终态错误时抛出。
+            DownloaderError: 根据上述两个选项传播内容级终态错误或全链地区限制错误。
 
         Example:
             # 使用默认优先级
@@ -945,7 +943,13 @@ class DownloaderManager:
             # 判定的结果后与主体合并；全链都判定不了则维持 None 返回，语义与
             # 探测前一致（fail-open）。
             accumulated: Optional[dict] = None
+            all_region_blocked = True
+            region_error: Optional[DownloaderError] = None
 
+            terminal_content_errors = (
+                CONTENT_LEVEL_ERROR_CODES if raise_content_errors is True
+                else CONTENT_LEVEL_ERROR_CODES.intersection(raise_content_errors or ())
+            )
             for name in downloader_names:
                 # 查找下载器
                 downloader = next((d for d in self.downloaders if d.name == name), None)
@@ -953,19 +957,16 @@ class DownloaderManager:
                     logger.debug(f"Downloader {name} not available, skipping")
                     continue
 
-                # 使用重试逻辑调用下载器
-                # 注意：_fetch_metadata_with_retry 在 raise_content_errors=True 且
-                # 命中内容级终态错误时会直接向上 raise（不吞异常），此处不捕获，
-                # 让异常自然传播出 get_metadata（连带释放上面的视频级锁）。这在
-                # 补全探测阶段同样适用：后续下载器抛出的内容级错误本身就是有效的
-                # 终态信号，不因为已经拿到过一次成功结果就被吞掉。
-                metadata = await self._fetch_metadata_with_retry(
-                    downloader, video_url, video_id, errors,
-                    raise_content_errors=raise_content_errors,
+                # 命中调用方指定的终态时直接上抛，即使已取得元数据、正在补全直播状态。
+                metadata, error = await self._fetch_metadata_with_retry(
+                    downloader, video_url, video_id, errors, terminal_content_errors,
                 )
 
                 if not metadata:
-                    # 该下载器未拿到数据，继续尝试链上下一个（原有降级语义不变）
+                    if error is not None and error.error_code == ErrorCode.VIDEO_REGION_BLOCKED:
+                        region_error = error
+                    else:
+                        all_region_blocked = False
                     continue
 
                 if accumulated is None:
@@ -999,6 +1000,9 @@ class DownloaderManager:
 
                 return accumulated
 
+            if raise_region_blocked_on_exhaustion and all_region_blocked and region_error is not None:
+                raise region_error
+
             # 所有下载器都失败
             logger.error(f"All downloaders failed to fetch metadata for {video_id}")
             if errors:
@@ -1012,8 +1016,8 @@ class DownloaderManager:
         video_url: str,
         video_id: str,
         errors: List[str],
-        raise_content_errors: bool = False,
-    ) -> Optional[dict]:
+        terminal_content_errors: AbstractSet[ErrorCode],
+    ) -> tuple[Optional[dict], Optional[DownloaderError]]:
         """
         使用指定下载器获取元数据，带有重试和指数退避。
 
@@ -1021,22 +1025,20 @@ class DownloaderManager:
         - 临时性网络错误（SSL、超时）：最多重试 2 次
         - API 限流、配额超限：不重试（直接降级）
         - 指数退避：1s, 2s
-        - 内容级终态错误（见 CONTENT_LEVEL_ERROR_CODES）：不重试，且当
-          raise_content_errors=True 时立即向上抛出（视频状态客观存在，
-          重试或换下载器都不会改变结果）
+        - 调用方指定的内容级终态错误：不重试，立即向上抛出
 
         Args:
             downloader: 下载器实例
             video_url: 视频 URL
             video_id: 视频 ID
             errors: 错误列表（用于记录失败信息）
-            raise_content_errors: 遇到内容级终态错误时是否向上抛出（而非吞掉返回 None）
+            terminal_content_errors: 立即向上抛出的内容级错误码集合
 
         Returns:
-            视频元数据字典，失败返回 None
+            元数据与最终 DownloaderError；没有相应结果时该项为 None
 
         Raises:
-            DownloaderError: 仅当 raise_content_errors=True 且遇到内容级终态错误时抛出。
+            DownloaderError: 遇到 terminal_content_errors 指定的错误时抛出。
         """
         # 默认最大重试次数
         max_retries = 2
@@ -1056,17 +1058,14 @@ class DownloaderManager:
                         f"(title: {metadata.get('title', 'N/A')[:50]})"
                         + (f" after {attempt} retry(ies)" if attempt > 0 else "")
                     )
-                    return metadata
+                    return metadata, None
 
             except DownloaderError as e:
-                # 内容级终态错误：视频状态客观存在，与下载器实现无关，拿到即可判定，
-                # 不必等重试或整条降级链跑完。放在 should_retry 判断之前，
-                # 确保即使某个下载器把它标记为"可重试"也不会白白重试。
-                if raise_content_errors and e.error_code in CONTENT_LEVEL_ERROR_CODES:
+                # 先判断调用方指定的终态，避免该错误被重试或换出口。
+                if e.error_code in terminal_content_errors:
                     logger.warning(
                         f"[{downloader.name}] Content-level terminal error: "
-                        f"{e.error_code.value} - {e.message}, raising immediately "
-                        f"(raise_content_errors=True)"
+                        f"{e.error_code.value} - {e.message}, raising immediately"
                     )
                     raise
 
@@ -1081,7 +1080,7 @@ class DownloaderManager:
                         f"{e.error_code.value} - {e.message} (not retryable, will fallback)"
                     )
                     errors.append(f"{downloader.name}: {e.message}")
-                    return None
+                    return None, e
 
                 if is_last_attempt:
                     # 已达到最大重试次数
@@ -1090,7 +1089,7 @@ class DownloaderManager:
                         f"after {max_retries + 1} attempts: {e.error_code.value} - {e.message}"
                     )
                     errors.append(f"{downloader.name}: {e.message} (after {max_retries + 1} attempts)")
-                    return None
+                    return None, e
 
                 # 计算退避时间（指数退避：1s, 2s）
                 backoff_delay = 2 ** attempt  # 1, 2
@@ -1108,9 +1107,9 @@ class DownloaderManager:
                     f"Failed to fetch metadata with {downloader.name}: {e} (unexpected error)"
                 )
                 errors.append(f"{downloader.name}: {e}")
-                return None
+                return None, None
 
-        return None
+        return None, None
 
     async def _save_metadata_to_db(self, video_id: str, metadata: dict) -> None:
         """
