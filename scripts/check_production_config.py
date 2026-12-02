@@ -7,12 +7,13 @@
 
 import asyncio
 import os
+import re
 import sys
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlsplit
 
-from dotenv import dotenv_values
+from dotenv.parser import parse_stream
 
 # 添加 src 目录到 Python 路径
 project_root = Path(__file__).parent.parent
@@ -49,12 +50,21 @@ class ProductionConfigChecker:
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
                     key, value = line.split("=", 1)
-                    self.config[key.strip()] = value.strip()
+                    key = key.strip()
+                    if key != "POT_PORT":
+                        self.config[key] = value.strip()
 
-        # 只调整 POT_PORT 的读取；语法错误被 dotenv 跳过时保留原值，供端口校验报错。
-        pot_port = dotenv_values(self.env_file, interpolate=False).get("POT_PORT")
-        if pot_port is not None:
-            self.config["POT_PORT"] = pot_port
+            # POT_PORT 只由 dotenv 解析；错误绑定没有 key，须用原文识别赋值。
+            f.seek(0)
+            for binding in parse_stream(f):
+                if binding.error and re.match(
+                    r"\s*(?:export[^\S\r\n]+)?(?:POT_PORT|'POT_PORT')[^\S\r\n]*=",
+                    binding.original.string,
+                ):
+                    print("POT_PORT 必须是 1 到 65535 的十进制端口（.env 赋值语法错误）")
+                    sys.exit(1)
+                if binding.key == "POT_PORT" and binding.value is not None:
+                    self.config["POT_PORT"] = binding.value
 
         print(f"✓ 已加载 {len(self.config)} 个配置项\n")
 

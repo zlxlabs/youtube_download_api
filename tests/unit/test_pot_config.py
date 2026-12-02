@@ -250,19 +250,26 @@ def test_production_config_checker_probes_compose_pot_only_on_published_port(tmp
                 assert "连接失败: ConnectError" in custom.stdout
                 assert requests[before:] == []
 
-            for invalid_port in (
-                f"{server.server_port}#invalid", f'"{server.server_port}', "0", "65536"
+            for invalid_setting in (
+                f"POT_PORT={server.server_port}#invalid\n",
+                f'POT_PORT="{server.server_port}\n',
+                "POT_PORT=0\n",
+                "POT_PORT=65536\n",
+                f'{port_line}POT_PORT="{server.server_port}\n',
+                f'{port_line}export POT_PORT="{server.server_port}\n',
             ):
                 env_file.write_text(
-                    config.replace(port_line, f"POT_PORT={invalid_port}\n"), encoding="utf-8"
+                    config.replace(port_line, invalid_setting), encoding="utf-8"
                 )
                 invalid = subprocess.run(
                     command, cwd=tmp_path, env=compose_env,
                     capture_output=True, encoding="utf-8", timeout=20,
                 )
-                assert requests[before:] == [], (invalid_port, requests[before:])
+                assert requests[before:] == [], (invalid_setting, requests[before:])
                 assert invalid.returncode != 0, invalid.stdout + invalid.stderr
                 assert "POT_PORT 必须是 1 到 65535 的十进制端口" in invalid.stdout
+                if invalid_setting.startswith(port_line):
+                    assert ".env 赋值语法错误" in invalid.stdout
                 assert "测试连接" not in invalid.stdout
         finally:
             server.shutdown()
