@@ -16,14 +16,18 @@ HALF_OPEN 状态下被取消 (asyncio.CancelledError) 时必须归还名额，
 """
 
 import asyncio
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
+from src.config import Settings
 from src.downloaders.circuit_breaker import (
     CircuitBreaker,
     CircuitBreakerOpen,
     CircuitState,
 )
+from src.downloaders.manager import DownloaderManager
 
 
 # ---------------------------------------------------------------------------
@@ -162,18 +166,40 @@ async def test_open_transitions_to_half_open_after_timeout():
 # HALF_OPEN 状态
 # ---------------------------------------------------------------------------
 
-async def test_half_open_success_threshold_closes():
-    """HALF_OPEN 下成功达 success_threshold 应恢复 CLOSED。"""
-    cb = CircuitBreaker(
-        "t", failure_threshold=1, timeout=0, half_open_max_calls=3, success_threshold=2
+@pytest.mark.parametrize(("configured_limit", "expected_limit"), [("1", 1), (None, 3)])
+async def test_half_open_success_threshold_closes(monkeypatch, configured_limit, expected_limit):
+    """实际 Settings 经管理器创建的 1/2 和默认 3/2 都能串行恢复。"""
+    if configured_limit is None:
+        monkeypatch.delenv("CIRCUIT_BREAKER_HALF_OPEN_CALLS", raising=False)
+    else:
+        monkeypatch.setenv("CIRCUIT_BREAKER_HALF_OPEN_CALLS", configured_limit)
+    settings = Settings(_env_file=None, circuit_breaker_enabled=True)
+    monkeypatch.setattr(
+        DownloaderManager, "_init_downloaders", lambda self: [SimpleNamespace(name="t")]
     )
-    with pytest.raises(ValueError):
-        await cb.call_async(_fail_async(ValueError()))
-    # 两次成功（达 success_threshold=2）应关闭
-    await cb.call_async(_ok_async())
+    cb = DownloaderManager(settings).circuit_breakers["t"]
+    assert cb.half_open_max_calls == expected_limit
+    assert cb.success_threshold == 2
+    cb.force_open()
+    cb.last_failure_time -= timedelta(seconds=cb.timeout)
+
+    assert await cb.call_async(_ok_async("first")) == "first"
     assert cb.state == CircuitState.HALF_OPEN
-    await cb.call_async(_ok_async())
+    assert await cb.call_async(_ok_async("second")) == "second"
     assert cb.is_closed
+    assert cb.half_open_calls == 0
+    assert await cb.call_async(_ok_async("after recovery")) == "after recovery"
+
+
+def test_sync_half_open_success_releases_probe_slot():
+    cb = CircuitBreaker("t", timeout=0, half_open_max_calls=1, success_threshold=2)
+    cb.force_open()
+
+    assert cb.call(_ok_sync("first")) == "first"
+    assert cb.is_half_open
+    assert cb.call(_ok_sync("second")) == "second"
+    assert cb.is_closed
+    assert cb.call(_ok_sync("after recovery")) == "after recovery"
 
 
 async def test_half_open_failure_reopens():
@@ -190,19 +216,55 @@ async def test_half_open_failure_reopens():
 
 
 async def test_half_open_max_calls_rejects():
-    """HALF_OPEN 下名额耗尽应抛 'max calls reached'。"""
-    cb = CircuitBreaker(
-        "t", failure_threshold=1, timeout=0, half_open_max_calls=2, success_threshold=5
-    )
-    with pytest.raises(ValueError):
-        await cb.call_async(_fail_async(ValueError()))
-    # 两次成功占满名额（success_threshold=5 不会关闭）
+    """HALF_OPEN 只有在探测仍在途且名额用尽时才拒绝。"""
+    cb = CircuitBreaker("t", timeout=0, half_open_max_calls=1, success_threshold=2)
+    cb.force_open()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def probe():
+        started.set()
+        await release.wait()
+
+    pending = asyncio.create_task(cb.call_async(probe))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert cb.half_open_calls == 1
+        with pytest.raises(CircuitBreakerOpen, match="max calls reached"):
+            await cb.call_async(_ok_async())
+    finally:
+        release.set()
+        await pending
+
+    assert cb.half_open_calls == 0
     await cb.call_async(_ok_async())
-    await cb.call_async(_ok_async())
-    assert cb.half_open_calls == 2
-    # 第三次：名额已满 → 拒绝
-    with pytest.raises(CircuitBreakerOpen, match="max calls reached"):
+    assert cb.is_closed
+
+
+async def test_stale_probe_success_cannot_affect_later_half_open_window():
+    cb = CircuitBreaker("t", timeout=0, half_open_max_calls=1, success_threshold=2)
+    cb.force_open()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def old_probe():
+        started.set()
+        await release.wait()
+
+    pending = asyncio.create_task(cb.call_async(old_probe))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        cb.force_open()
         await cb.call_async(_ok_async())
+    finally:
+        release.set()
+        await pending
+
+    assert cb.is_half_open
+    assert cb.success_count == 1
+    assert cb.half_open_calls == 0
+    await cb.call_async(_ok_async())
+    assert cb.is_closed
 
 
 # ---------------------------------------------------------------------------

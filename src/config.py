@@ -359,11 +359,6 @@ class Settings(BaseSettings):
         """Parse CDP URL list from comma-separated string."""
         return [url.strip() for url in self.cdp_urls.split(",") if url.strip()]
 
-    @property
-    def cdp_connection_pool_enabled(self) -> bool:
-        """Check if CDP connection pool is enabled (reserved)."""
-        return self.cdp_max_connections > 1
-
     # ============ Downloader Configuration ============
     downloader_priority: str = Field(
         default="ytdlp,tikhub",
@@ -415,7 +410,7 @@ class Settings(BaseSettings):
     circuit_breaker_half_open_calls: int = Field(
         default=3,
         ge=1,
-        description="Maximum calls allowed in half-open state",
+        description="Maximum concurrent probes in half-open state",
     )
 
     # ============ IP Ban Circuit Breaker Configuration ============

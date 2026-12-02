@@ -144,7 +144,7 @@ class IPBanCircuitBreaker:
         """
         if not self.banned_at:
             return 0
-        return int((datetime.now() - self.banned_at).total_seconds())
+        return max(0, int((datetime.now() - self.banned_at).total_seconds()))
 
     def get_time_since_last_attempt(self) -> Optional[int]:
         """
@@ -404,17 +404,22 @@ class IPBanCircuitBreaker:
         """
         延长当前熔断时间。
 
-        通过重置 banned_at 来实现延长效果。
+        从当前时刻和现有探测截止时间中较晚的一刻开始延长。
+        沿用持久化的 banned_at 作为最小等待窗口的起算点，使重启后仍能
+        得到相同的截止时间，无需为延长增加新的持久化字段。
 
         Args:
-            additional_duration: 额外延长的秒数
+            additional_duration: 额外延长的秒数（非正数不改变状态）
         """
-        if self.current_level == IPBanLevel.NORMAL:
+        if self.current_level == IPBanLevel.NORMAL or additional_duration <= 0:
             return
 
         old_state = self.get_state()
-        # 简单实现：重置开始时间（相当于延长）
-        self.banned_at = datetime.now()
+        recovery_time = old_state.estimated_recovery_at
+        assert recovery_time is not None, "Active IP ban has no recovery time"
+        self.banned_at = max(datetime.now(), recovery_time) + timedelta(
+            seconds=additional_duration - self.MIN_WAIT_BEFORE_RETRY
+        )
         self.last_attempt_at = None
 
         logger.info(
@@ -477,16 +482,19 @@ class IPBanCircuitBreaker:
         if self.current_level == IPBanLevel.NORMAL:
             return True, "No ban active"
 
-        # 使用覆盖值或默认值
-        min_wait = min_wait_override or self.MIN_WAIT_BEFORE_RETRY
+        min_wait = (
+            min_wait_override if min_wait_override is not None else self.MIN_WAIT_BEFORE_RETRY
+        )
 
-        # 检查最小等待时间
-        time_since_ban = self.get_time_since_ban()
+        # 延长后时间锚可能在将来；实际门槛不能使用已截断为非负的展示时长。
+        time_since_ban = (
+            (datetime.now() - self.banned_at).total_seconds() if self.banned_at else 0
+        )
         if time_since_ban < min_wait:
             remaining = min_wait - time_since_ban
             return (
                 False,
-                f"Minimum wait not reached: {remaining // 60} minutes remaining",
+                f"Minimum wait not reached: {int(remaining // 60)} minutes remaining",
             )
 
         # 检查重试间隔
@@ -498,4 +506,4 @@ class IPBanCircuitBreaker:
                 f"Too soon after last attempt: {remaining // 60} minutes remaining",
             )
 
-        return True, f"Allowed after {time_since_ban // 60} minutes of ban"
+        return True, f"Allowed after {int(time_since_ban // 60)} minutes of ban"

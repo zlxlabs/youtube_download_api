@@ -19,7 +19,6 @@ class TaskStatus(str, Enum):
     COMPLETED = "completed"  # Successfully completed
     FAILED = "failed"  # Failed after all retries
     CANCELLED = "cancelled"  # Cancelled by user
-    DELAYED_IP_BAN = "delayed_ip_ban"  # Delayed due to IP ban (will retry later)
 
 
 class ErrorCode(str, Enum):

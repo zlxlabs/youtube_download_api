@@ -26,8 +26,8 @@ class ExecutionDecision:
     用于 Worker 判断任务是否应该执行。
     """
 
-    action: Literal["execute", "delay", "reject"]
-    """执行动作：execute=执行, delay=延迟, reject=拒绝"""
+    action: Literal["execute", "delay"]
+    """执行动作：execute=执行, delay=延迟"""
 
     reason: str
     """决策原因（用于日志和用户提示）"""
@@ -51,7 +51,7 @@ class IPBanState:
     """当前熔断级别"""
 
     banned_at: Optional[datetime] = None
-    """熔断开始时间"""
+    """最小等待窗口的起算时间；延长时会随截止时间平移。"""
 
     last_attempt_at: Optional[datetime] = None
     """上次尝试时间（被动探测）"""
