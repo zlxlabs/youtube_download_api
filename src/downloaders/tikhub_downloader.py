@@ -382,12 +382,17 @@ class TikHubDownloader(BaseDownloader):
 
         video_data: dict[str, Any] = data.get("data", {})
 
+        # 只有完整的字幕目录（包括明确为空）才覆盖字幕能力。
+        response_caps = requested_caps
+        if include_transcript and self._subtitle_directory_error(video_data) is not None:
+            response_caps = requested_caps - {"transcript"}
+
         # 并发请求可能已在等待 HTTP 响应期间缓存了严格超集；get 忽略过期条目。
         existing_entry = self._api_cache.get(video_id)
-        if existing_entry is None or not (existing_entry["caps"] > requested_caps):
-            self._api_cache[video_id] = {"caps": requested_caps, "data": video_data}
+        if existing_entry is None or not (existing_entry["caps"] > response_caps):
+            self._api_cache[video_id] = {"caps": response_caps, "data": video_data}
             logger.debug(
-                f"[tikhub] API response cached: {video_id} (caps={sorted(requested_caps)})"
+                f"[tikhub] API response cached: {video_id} (caps={sorted(response_caps)})"
             )
 
         return video_data
@@ -491,6 +496,21 @@ class TikHubDownloader(BaseDownloader):
         selected_url: Optional[str] = selected.get("url")
         return selected_url
 
+    @staticmethod
+    def _subtitle_directory_error(video_data: dict[str, Any]) -> Optional[str]:
+        """返回目录探测未完成的原因；完整的空列表也返回 None。"""
+        subtitles = video_data.get("subtitles")
+        if not isinstance(subtitles, dict):
+            return "subtitles missing or not an object"
+        if subtitles.get("errorId") != "Success":
+            return f"errorId={subtitles.get('errorId')!r}"
+        items = subtitles.get("items")
+        if not isinstance(items, list):
+            return "subtitles.items missing or not a list"
+        if any(not isinstance(item, dict) for item in items):
+            return "subtitles.items contains a non-object entry"
+        return None
+
     def _select_subtitle(self, video_data: dict[str, Any]) -> Optional[dict]:
         """
         选择最佳字幕。
@@ -506,16 +526,7 @@ class TikHubDownloader(BaseDownloader):
         Raises:
             DownloaderError: 字幕目录探测未完成。
         """
-        subtitles = video_data.get("subtitles")
-        if not isinstance(subtitles, dict):
-            reason = "subtitles missing or not an object"
-        elif subtitles.get("errorId") != "Success":
-            reason = f"errorId={subtitles.get('errorId')!r}"
-        elif not isinstance(subtitles.get("items"), list):
-            reason = "subtitles.items missing or not a list"
-        else:
-            items: list[dict[str, Any]] = subtitles["items"]
-            reason = None
+        reason = self._subtitle_directory_error(video_data)
         if reason is not None:
             raise DownloaderError(
                 message=f"Subtitle directory probe incomplete: {reason}",
@@ -523,6 +534,7 @@ class TikHubDownloader(BaseDownloader):
                 downloader=self.name,
             )
 
+        items: list[dict[str, Any]] = video_data["subtitles"]["items"]
         if not items:
             return None
 

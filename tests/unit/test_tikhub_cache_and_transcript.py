@@ -309,6 +309,31 @@ class TestCacheCapabilityIsolation:
 
 class TestCacheSupersetReuse:
     @pytest.mark.asyncio
+    async def test_incomplete_directory_is_refetched_after_upstream_recovers(
+        self, stack: TikHubStack
+    ) -> None:
+        downloader = stack.manager.downloaders[0]
+        args = (TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp, False, True)
+        stack.fake.subtitle_directory_override = {
+            "subtitles": {"errorId": "UpstreamError", "items": []}
+        }
+        with pytest.raises(DownloaderError, match="errorId='UpstreamError'"):
+            await downloader.download_resources(*args)
+        assert stack.fake.subtitle_api_requests == []
+
+        stack.fake.subtitle_directory_override = None
+        result = await downloader.download_resources(*args)
+
+        assert [
+            (r.url.params["video_id"], r.url.params["subtitles"])
+            for r in stack.fake.video_info_requests
+        ] == [(TEST_VIDEO_ID, "true"), (TEST_VIDEO_ID, "true")]
+        assert result.has_transcript is True
+        assert result.transcript_path is not None
+        assert result.transcript_path.suffix == ".srt"
+        assert result.transcript_path.read_text(encoding="utf-8") == SRT_CONTENT
+
+    @pytest.mark.asyncio
     async def test_full_capability_cache_reused_for_transcript_only(
         self, stack: TikHubStack
     ) -> None:
@@ -472,6 +497,37 @@ class TestTranscriptTristateThroughWorker:
         assert any(
             f"Subtitle directory probe incomplete: {reason}" in msg for msg in loguru_messages
         )
+
+    @pytest.mark.asyncio
+    async def test_non_object_subtitle_entry_keeps_unknown_and_delivers_audio(
+        self, stack: TikHubStack, loguru_messages: list[str]
+    ) -> None:
+        stack.fake.subtitle_directory_override = {
+            "subtitles": {"errorId": "Success", "items": [None]}
+        }
+        final = await _run_task(stack, _make_worker(stack), True, True, "t-null-entry")
+
+        assert final.status == TaskStatus.COMPLETED
+        resource = await stack.db.get_video_resource(TEST_VIDEO_ID)
+        assert resource is not None
+        assert resource.has_native_transcript is None
+        files = await _files_for(stack)
+        _assert_audio_bytes(stack, files)
+        assert files["transcript"] is None
+        assert stack.fake.subtitle_api_requests == []
+        reason = "Subtitle directory probe incomplete: subtitles.items contains a non-object entry"
+        assert any(reason in message for message in loguru_messages)
+
+        with pytest.raises(DownloaderError) as failed:
+            await stack.manager.downloaders[0].download_resources(
+                TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp, False, True
+            )
+        assert failed.value.message == reason
+        assert failed.value.error_code == ErrorCode.DOWNLOAD_FAILED
+        assert [
+            (r.url.params["audios"], r.url.params["subtitles"])
+            for r in stack.fake.video_info_requests
+        ] == [("false", "false"), ("auto", "true"), ("false", "true")]
 
     @pytest.mark.asyncio
     async def test_empty_subtitle_list_confirms_absent(
