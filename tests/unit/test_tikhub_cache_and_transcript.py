@@ -14,6 +14,7 @@ TikHubDownloader、DownloadWorker、真实 SQLite（test_db fixture）、真实 
 - S3：旧流式 _download_audio 方法已删除（全仓零引用），这里加存在性守卫。
 """
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,8 +27,8 @@ import pytest_asyncio
 
 from src.config import Settings
 from src.core.worker import DownloadWorker
-from src.db.models import Task, TaskPriority, TaskStatus
-from src.downloaders.exceptions import DownloaderError
+from src.db.models import ErrorCode, Task, TaskPriority, TaskStatus
+from src.downloaders.exceptions import AllDownloadersFailed, DownloaderError
 from src.downloaders.manager import DownloaderManager
 from src.downloaders.tikhub_downloader import TikHubDownloader
 from src.services.file_service import FileService
@@ -86,6 +87,7 @@ class FakeTikHubAPI:
 
     subtitle_status: int = 200
     subtitle_items: Optional[list[dict]] = None
+    subtitle_directory_override: Optional[dict] = None
     video_info_requests: list[httpx.Request] = field(default_factory=list)
     subtitle_api_requests: list[httpx.Request] = field(default_factory=list)
     audio_requests: list[httpx.Request] = field(default_factory=list)
@@ -100,6 +102,12 @@ class FakeTikHubAPI:
                 include_transcript=(params.get("subtitles") == "true"),
                 subtitle_items=self.subtitle_items,
             )
+            if (
+                params.get("subtitles") == "true"
+                and self.subtitle_directory_override is not None
+            ):
+                del payload["data"]["subtitles"]
+                payload["data"].update(self.subtitle_directory_override)
             return httpx.Response(200, json=payload)
         if path.endswith("/get_video_subtitles"):
             self.subtitle_api_requests.append(request)
@@ -229,6 +237,12 @@ async def _files_for(stack: TikHubStack) -> dict:
     return await file_service.get_all_files_for_video(TEST_VIDEO_ID)
 
 
+def _assert_audio_bytes(stack: TikHubStack, files: dict) -> None:
+    audio_record = files["audio"]
+    assert audio_record is not None, "音频产物应正常交付落库"
+    assert (stack.settings.data_dir / audio_record.filepath).read_bytes() == AUDIO_CONTENT
+
+
 # ==================== G1: 缓存能力隔离与超集复用 ====================
 
 
@@ -268,7 +282,7 @@ class TestCacheCapabilityIsolation:
         assert reqs[1].url.params["audios"] == "auto"
         assert reqs[1].url.params["subtitles"] == "false"
         files = await _files_for(stack)
-        assert files["audio"] is not None, "音频任务应交付真实音频文件"
+        _assert_audio_bytes(stack, files)
 
     @pytest.mark.asyncio
     async def test_transcript_cached_entry_refetches_for_audio(
@@ -288,7 +302,7 @@ class TestCacheCapabilityIsolation:
         assert reqs[2].url.params["audios"] == "auto"
         assert reqs[2].url.params["subtitles"] == "false"
         files = await _files_for(stack)
-        assert files["audio"] is not None, "第二个任务应交付真实音频文件"
+        _assert_audio_bytes(stack, files)
         assert files["transcript"] is not None
 
 
@@ -317,6 +331,45 @@ class TestCacheSupersetReuse:
         assert len(stack.fake.video_info_requests) == 2, (
             "全能力缓存应被仅字幕请求复用，不得重复发 video-info 网络请求"
         )
+
+    @pytest.mark.asyncio
+    async def test_late_metadata_response_does_not_replace_full_cache(
+        self, stack: TikHubStack
+    ) -> None:
+        downloader = stack.manager.downloaders[0]
+        metadata_requested = asyncio.Event()
+        release_metadata = asyncio.Event()
+
+        async def hold_metadata(request: httpx.Request) -> httpx.Response:
+            response = stack.fake.handle(request)
+            if request.url.params.get("videos") == "true":
+                metadata_requested.set()
+                await release_metadata.wait()
+            return response
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(hold_metadata)) as client:
+            with patch.object(downloader, "client", client):
+                async with asyncio.timeout(5), asyncio.TaskGroup() as race:
+                    metadata = race.create_task(
+                        downloader.fetch_metadata(TEST_VIDEO_URL, TEST_VIDEO_ID)
+                    )
+                    await metadata_requested.wait()
+                    await downloader.download_resources(
+                        TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp / "full", True, True
+                    )
+                    release_metadata.set()
+
+                assert metadata.result() is not None
+                reused = await downloader.download_resources(
+                    TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp / "reuse", True, True
+                )
+        assert [
+            (r.url.params["audios"], r.url.params["subtitles"])
+            for r in stack.fake.video_info_requests
+        ] == [("false", "false"), ("auto", "true")]
+        assert reused.audio_path is not None
+        assert reused.audio_path.read_bytes() == AUDIO_CONTENT
+        assert reused.transcript_path is not None
 
     @pytest.mark.asyncio
     async def test_same_capability_repeat_reuses_cache(self, stack: TikHubStack) -> None:
@@ -348,7 +401,7 @@ def loguru_messages():
     """捕获 loguru 消息正文（loguru 不接入 pytest caplog，需挂临时 sink）。"""
     messages: list[str] = []
     sink_id = app_logger.add(
-        lambda message: messages.append(message.record["message"]), level="INFO"
+        lambda message: messages.append(message.record["message"]), level="ERROR"
     )
     yield messages
     app_logger.remove(sink_id)
@@ -373,12 +426,51 @@ class TestTranscriptTristateThroughWorker:
             "有轨但拉取失败必须保持未确认（None），不得写成确认无字幕（False/0）"
         )
         files = await _files_for(stack)
-        assert files["audio"] is not None, "音频产物应正常交付落库"
+        _assert_audio_bytes(stack, files)
         assert files["transcript"] is None
         assert any(
-            "Subtitle track exists but fetch failed" in message
+            "Subtitle request failed" in message
+            and "Subtitle fetch failed via TikHub conversion API" in message
             for message in loguru_messages
         ), "失败必须留明确 error 日志（失败可见性）"
+
+        result = await stack.manager.download_with_fallback(
+            TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp / "mixed-result", True, True
+        )
+        assert result.partial_success is True
+        assert result.has_transcript is None
+        assert result.transcript_error == "Subtitle fetch failed via TikHub conversion API"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("override", "reason"),
+        [
+            ({}, "subtitles missing or not an object"),
+            ({"subtitles": []}, "subtitles missing or not an object"),
+            ({"subtitles": {"errorId": "UpstreamError", "items": []}}, "errorId='UpstreamError'"),
+            ({"subtitles": {"errorId": "Success"}}, "subtitles.items missing or not a list"),
+            ({"subtitles": {"errorId": "Success", "items": {}}}, "subtitles.items missing or not a list"),
+        ],
+        ids=["missing-subtitles", "not-an-object", "upstream-error", "missing-items", "not-a-list"],
+    )
+    async def test_incomplete_subtitle_directory_keeps_unknown_and_delivers_audio(
+        self, stack: TikHubStack, loguru_messages: list[str], override: dict, reason: str
+    ) -> None:
+        stack.fake.subtitle_directory_override = override
+        final = await _run_task(stack, _make_worker(stack), True, True, "t-incomplete")
+
+        assert final.status == TaskStatus.COMPLETED
+        resource = await stack.db.get_video_resource(TEST_VIDEO_ID)
+        assert resource is not None
+        assert resource.has_native_transcript is None
+        files = await _files_for(stack)
+        _assert_audio_bytes(stack, files)
+        assert files["transcript"] is None
+        assert stack.fake.subtitle_api_requests == []
+        assert stack.fake.video_info_requests[-1].url.params["subtitles"] == "true"
+        assert any(
+            f"Subtitle directory probe incomplete: {reason}" in msg for msg in loguru_messages
+        )
 
     @pytest.mark.asyncio
     async def test_empty_subtitle_list_confirms_absent(
@@ -396,7 +488,7 @@ class TestTranscriptTristateThroughWorker:
         assert resource is not None
         assert resource.has_native_transcript is False
         files = await _files_for(stack)
-        assert files["audio"] is not None
+        _assert_audio_bytes(stack, files)
         assert files["transcript"] is None
 
     @pytest.mark.asyncio
@@ -418,13 +510,43 @@ class TestTranscriptTristateThroughWorker:
         transcript_path = stack.settings.data_dir / transcript_record.filepath
         assert transcript_path.exists()
         assert transcript_path.read_text(encoding="utf-8") == SRT_CONTENT
-        assert files["audio"] is not None
+        _assert_audio_bytes(stack, files)
 
 
 # ==================== D2 单元级 + S3 死代码守卫 ====================
 
 
 class TestSubtitleFailureSemantics:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("managed", [False, True], ids=["downloader", "manager"])
+    @pytest.mark.parametrize(
+        "incomplete_directory", [False, True], ids=["conversion-503", "directory-error"]
+    )
+    async def test_subtitle_only_raises_specific_failure(
+        self, stack: TikHubStack, managed: bool, incomplete_directory: bool
+    ) -> None:
+        if incomplete_directory:
+            stack.fake.subtitle_directory_override = {}
+            reason = "Subtitle directory probe incomplete: subtitles missing or not an object"
+        else:
+            stack.fake.subtitle_status = 503
+            reason = "Subtitle fetch failed via TikHub conversion API"
+
+        args = (TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp, False, True)
+        if managed:
+            with pytest.raises(AllDownloadersFailed, match=reason) as failed:
+                await stack.manager.download_with_fallback(*args)
+            assert [attempt.message for attempt in failed.value.attempts] == [reason]
+        else:
+            with pytest.raises(DownloaderError) as failed:
+                await stack.manager.downloaders[0].download_resources(*args)
+            assert failed.value.message == reason
+        assert failed.value.error_code == ErrorCode.DOWNLOAD_FAILED
+        assert stack.fake.audio_requests == []
+        assert [r.url.params["subtitle_url"] for r in stack.fake.subtitle_api_requests] == (
+            [] if incomplete_directory else [SUBTITLE_URL]
+        )
+
     @pytest.mark.asyncio
     async def test_download_subtitle_raises_instead_of_returning_none(
         self, tmp_path: Path

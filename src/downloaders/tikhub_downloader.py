@@ -163,54 +163,37 @@ class TikHubDownloader(BaseDownloader):
                         downloader=self.name,
                     )
 
-            # 4. 下载字幕（如果需要）
-            # 三态语义（#38 D2）：has_transcript 只有两种落定值——
-            # False：上游明确返回空字幕列表（确认无字幕）；
-            # True：字幕轨存在且实际下载成功。
-            # 字幕轨存在但拉取/转换失败时必须保持 None（未确认），
-            # 不得折成与「确认无字幕」等价的 False，否则 worker 会把
-            # has_native_transcript=0 写进真实 SQLite 造成永久误判。
+            # 4. 下载字幕（如果需要）。探测或转换失败时保持 None（未确认），
+            # 不得让 worker 将失败作为「确认无字幕」写入 SQLite。
             transcript_path = None
-            has_transcript = False if include_transcript else None
+            has_transcript = None
             transcript_error: Optional[str] = None
             transcript_error_code: Optional[str] = None
             partial_success = False
             if include_transcript:
-                logger.debug("[tikhub] Step 4: Selecting subtitle...")
-                subtitle_info = self._select_subtitle(video_data)
-                if subtitle_info is None:
-                    # 字幕列表为空 / API 报告不可用：探测完成，确认无字幕
-                    logger.info(
-                        "[tikhub] No subtitle track listed by upstream "
-                        "(transcript confirmed absent)"
-                    )
-                else:
-                    logger.debug("[tikhub] Step 4: Starting subtitle download...")
-                    try:
+                try:
+                    subtitle_info = self._select_subtitle(video_data)
+                    if subtitle_info is None:
+                        has_transcript = False
+                        logger.info(
+                            "[tikhub] No subtitle track listed by upstream "
+                            "(transcript confirmed absent)"
+                        )
+                    else:
                         transcript_path = await self._download_subtitle(
                             subtitle_info, output_dir, video_id
                         )
-                        logger.debug(
-                            f"[tikhub] Step 4: Subtitle downloaded to {transcript_path}"
-                        )
-                        # 只有在实际下载成功时才标记为有字幕
-                        has_transcript = transcript_path is not None
-                    except DownloaderError as sub_err:
-                        # 有轨但拉取/转换失败：保持未确认状态（None），保留失败
-                        # 信息，不阻断已成功下载的音频交付
-                        logger.error(
-                            f"[tikhub] Subtitle track exists but fetch failed "
-                            f"(has_transcript kept as None/unknown): {sub_err.message}"
-                        )
-                        transcript_path = None
-                        has_transcript = None
-                        transcript_error = sub_err.message
-                        transcript_error_code = (
-                            sub_err.error_code.value
-                            if sub_err.error_code is not None
-                            else None
-                        )
-                        partial_success = True
+                        has_transcript = True
+                except DownloaderError as sub_err:
+                    logger.error(
+                        f"[tikhub] Subtitle request failed for {video_id} "
+                        f"(has_transcript unknown): {sub_err.message}"
+                    )
+                    if audio_path is None:
+                        raise
+                    transcript_error = sub_err.message
+                    transcript_error_code = sub_err.error_code.value
+                    partial_success = True
 
             logger.info(
                 f"[tikhub] Download completed: audio={audio_path}, transcript={transcript_path}"
@@ -319,8 +302,8 @@ class TikHubDownloader(BaseDownloader):
           （audio=audios 直链 / transcript=subtitles 轨道列表；title 等基础元数据
           每次请求都会返回，不作为维度）
         - 复用判定：超集复用——仅当缓存条目的能力集合覆盖本次请求的全部能力时
-          才命中；否则必须重新携带完整参数请求 TikHub 并覆盖缓存。前置
-          fetch_metadata（include_audio=False, include_transcript=False）写入的
+          才命中；否则重新携带完整参数请求 TikHub。写回时保留并发请求已缓存的
+          更强条目。前置 fetch_metadata（include_audio=False, include_transcript=False）写入的
           纯元数据缓存不允许被音频/字幕请求命中（#38 D1）
         - TTL: 3小时（YouTube 链接通常 6-12 小时有效）
         - 目的：避免短期内重复 API 调用，节省成本
@@ -399,11 +382,13 @@ class TikHubDownloader(BaseDownloader):
 
         video_data: dict[str, Any] = data.get("data", {})
 
-        # 3. 缓存响应（连同本次请求覆盖的能力维度；后续按超集判定复用）
-        self._api_cache[video_id] = {"caps": requested_caps, "data": video_data}
-        logger.debug(
-            f"[tikhub] API response cached: {video_id} (caps={sorted(requested_caps)})"
-        )
+        # 并发请求可能已在等待 HTTP 响应期间缓存了严格超集；get 忽略过期条目。
+        existing_entry = self._api_cache.get(video_id)
+        if existing_entry is None or not (existing_entry["caps"] > requested_caps):
+            self._api_cache[video_id] = {"caps": requested_caps, "data": video_data}
+            logger.debug(
+                f"[tikhub] API response cached: {video_id} (caps={sorted(requested_caps)})"
+            )
 
         return video_data
 
@@ -516,14 +501,28 @@ class TikHubDownloader(BaseDownloader):
             video_data: TikHub API 返回的数据
 
         Returns:
-            字幕信息字典，如果没有则返回 None
-        """
-        subtitles = video_data.get("subtitles", {})
-        if subtitles.get("errorId") != "Success":
-            logger.info(f"[tikhub] Subtitles not available: {subtitles.get('errorId')}")
-            return None
+            字幕信息字典，仅在上游明确返回空列表时返回 None。
 
-        items: list[dict[str, Any]] = subtitles.get("items", [])
+        Raises:
+            DownloaderError: 字幕目录探测未完成。
+        """
+        subtitles = video_data.get("subtitles")
+        if not isinstance(subtitles, dict):
+            reason = "subtitles missing or not an object"
+        elif subtitles.get("errorId") != "Success":
+            reason = f"errorId={subtitles.get('errorId')!r}"
+        elif not isinstance(subtitles.get("items"), list):
+            reason = "subtitles.items missing or not a list"
+        else:
+            items: list[dict[str, Any]] = subtitles["items"]
+            reason = None
+        if reason is not None:
+            raise DownloaderError(
+                message=f"Subtitle directory probe incomplete: {reason}",
+                error_code=ErrorCode.DOWNLOAD_FAILED,
+                downloader=self.name,
+            )
+
         if not items:
             return None
 
@@ -822,7 +821,7 @@ class TikHubDownloader(BaseDownloader):
         TikHub 返回的是字幕 URL，需要下载并转换为 SRT 格式。
 
         失败语义（#38 D2）：字幕轨存在但拉取/转换失败时抛出 DownloaderError，
-        由调用方把 has_transcript 保持为 None（未确认）并继续交付已成功的音频；
+        调用方仅在音频已交付时保留 None（未确认）并返回部分成功，否则直接上抛；
         本方法绝不返回 None 把失败折叠成「无字幕」。
 
         Args:
