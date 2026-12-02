@@ -65,6 +65,9 @@ class TikHubDownloader(BaseDownloader):
         # 目的：避免短期内重复 API 调用（节省成本）
         # 使用场景：人工上传后立即下载，可复用下载链接
         # TTL：3小时（保守值，YouTube 链接通常 6-12 小时有效）
+        # 条目结构：{"caps": frozenset({"audio"/"transcript"}), "data": 响应数据}。
+        # caps 记录该响应实际包含的数据维度，复用前必须做超集判定（见
+        # _fetch_video_info），防止元数据缓存被串用给音频/字幕请求（#38 D1）。
         cache_ttl_hours = getattr(settings, "tikhub_cache_ttl_hours", 3)
         self._api_cache: TTLCache[str, dict[str, Any]] = TTLCache(
             maxsize=100,  # 最多缓存 100 个视频
@@ -161,19 +164,53 @@ class TikHubDownloader(BaseDownloader):
                     )
 
             # 4. 下载字幕（如果需要）
+            # 三态语义（#38 D2）：has_transcript 只有两种落定值——
+            # False：上游明确返回空字幕列表（确认无字幕）；
+            # True：字幕轨存在且实际下载成功。
+            # 字幕轨存在但拉取/转换失败时必须保持 None（未确认），
+            # 不得折成与「确认无字幕」等价的 False，否则 worker 会把
+            # has_native_transcript=0 写进真实 SQLite 造成永久误判。
             transcript_path = None
             has_transcript = False if include_transcript else None
+            transcript_error: Optional[str] = None
+            transcript_error_code: Optional[str] = None
+            partial_success = False
             if include_transcript:
                 logger.debug("[tikhub] Step 4: Selecting subtitle...")
                 subtitle_info = self._select_subtitle(video_data)
-                if subtitle_info:
-                    logger.debug("[tikhub] Step 4: Starting subtitle download...")
-                    transcript_path = await self._download_subtitle(
-                        subtitle_info, output_dir, video_id
+                if subtitle_info is None:
+                    # 字幕列表为空 / API 报告不可用：探测完成，确认无字幕
+                    logger.info(
+                        "[tikhub] No subtitle track listed by upstream "
+                        "(transcript confirmed absent)"
                     )
-                    logger.debug(f"[tikhub] Step 4: Subtitle downloaded to {transcript_path}")
-                    # 只有在实际下载成功时才标记为有字幕
-                    has_transcript = transcript_path is not None
+                else:
+                    logger.debug("[tikhub] Step 4: Starting subtitle download...")
+                    try:
+                        transcript_path = await self._download_subtitle(
+                            subtitle_info, output_dir, video_id
+                        )
+                        logger.debug(
+                            f"[tikhub] Step 4: Subtitle downloaded to {transcript_path}"
+                        )
+                        # 只有在实际下载成功时才标记为有字幕
+                        has_transcript = transcript_path is not None
+                    except DownloaderError as sub_err:
+                        # 有轨但拉取/转换失败：保持未确认状态（None），保留失败
+                        # 信息，不阻断已成功下载的音频交付
+                        logger.error(
+                            f"[tikhub] Subtitle track exists but fetch failed "
+                            f"(has_transcript kept as None/unknown): {sub_err.message}"
+                        )
+                        transcript_path = None
+                        has_transcript = None
+                        transcript_error = sub_err.message
+                        transcript_error_code = (
+                            sub_err.error_code.value
+                            if sub_err.error_code is not None
+                            else None
+                        )
+                        partial_success = True
 
             logger.info(
                 f"[tikhub] Download completed: audio={audio_path}, transcript={transcript_path}"
@@ -186,6 +223,9 @@ class TikHubDownloader(BaseDownloader):
                 audio_path=audio_path,
                 transcript_path=transcript_path,
                 has_transcript=has_transcript,
+                partial_success=partial_success,
+                transcript_error=transcript_error,
+                transcript_error_code=transcript_error_code,
             )
 
         except DownloadCancelledError:
@@ -275,7 +315,13 @@ class TikHubDownloader(BaseDownloader):
         从 TikHub API 获取视频信息（带缓存）。
 
         缓存策略：
-        - 缓存 key: video_id（不区分请求参数）
+        - 缓存 key: video_id；条目同时记录该响应覆盖的能力维度
+          （audio=audios 直链 / transcript=subtitles 轨道列表；title 等基础元数据
+          每次请求都会返回，不作为维度）
+        - 复用判定：超集复用——仅当缓存条目的能力集合覆盖本次请求的全部能力时
+          才命中；否则必须重新携带完整参数请求 TikHub 并覆盖缓存。前置
+          fetch_metadata（include_audio=False, include_transcript=False）写入的
+          纯元数据缓存不允许被音频/字幕请求命中（#38 D1）
         - TTL: 3小时（YouTube 链接通常 6-12 小时有效）
         - 目的：避免短期内重复 API 调用，节省成本
 
@@ -291,10 +337,23 @@ class TikHubDownloader(BaseDownloader):
             httpx.HTTPStatusError: HTTP 错误
             DownloaderError: API 返回错误
         """
-        # 1. 检查缓存
-        if video_id in self._api_cache:
-            logger.info(f"[tikhub] ✓ API cache hit: {video_id}")
-            return self._api_cache[video_id]
+        # 1. 检查缓存（超集复用：缓存能力必须覆盖本次请求的全部能力维度）
+        requested_caps = self._capability_set(include_audio, include_transcript)
+        cached_entry = self._api_cache.get(video_id)
+        if cached_entry is not None and cached_entry["caps"] >= requested_caps:
+            logger.info(
+                f"[tikhub] API cache hit: {video_id} "
+                f"(cached_caps={sorted(cached_entry['caps'])}, "
+                f"requested_caps={sorted(requested_caps)})"
+            )
+            cached_data: dict[str, Any] = cached_entry["data"]
+            return cached_data
+        if cached_entry is not None:
+            logger.info(
+                f"[tikhub] API cache capability miss: {video_id} "
+                f"(cached_caps={sorted(cached_entry['caps'])}, "
+                f"requested_caps={sorted(requested_caps)}), refetching"
+            )
 
         # 2. 缓存未命中，调用 API
         logger.debug(f"[tikhub] API cache miss, calling API: {video_id}")
@@ -340,11 +399,28 @@ class TikHubDownloader(BaseDownloader):
 
         video_data: dict[str, Any] = data.get("data", {})
 
-        # 3. 缓存响应（包含下载链接）
-        self._api_cache[video_id] = video_data
-        logger.debug(f"[tikhub] API response cached: {video_id}")
+        # 3. 缓存响应（连同本次请求覆盖的能力维度；后续按超集判定复用）
+        self._api_cache[video_id] = {"caps": requested_caps, "data": video_data}
+        logger.debug(
+            f"[tikhub] API response cached: {video_id} (caps={sorted(requested_caps)})"
+        )
 
         return video_data
+
+    @staticmethod
+    def _capability_set(include_audio: bool, include_transcript: bool) -> frozenset[str]:
+        """
+        把 include_* 请求参数映射为数据能力维度集合。
+
+        title/channel 等基础元数据任何参数组合都会返回，不构成维度；
+        audios 直链与 subtitles 轨道列表只在对应参数开启时才出现在响应中。
+        """
+        caps: set[str] = set()
+        if include_audio:
+            caps.add("audio")
+        if include_transcript:
+            caps.add("transcript")
+        return frozenset(caps)
 
     def _parse_video_metadata(
         self, video_data: dict[str, Any], video_id: str
@@ -737,136 +813,6 @@ class TikHubDownloader(BaseDownloader):
                 downloader=self.name,
             ) from e
 
-    async def _download_audio(
-        self, audio_url: str, output_dir: Path, video_id: str
-    ) -> Path:
-        """
-        下载音频文件。
-
-        Args:
-            audio_url: 音频直链 URL
-            output_dir: 输出目录
-            video_id: 视频 ID（用于文件名）
-
-        Returns:
-            下载的文件路径
-
-        Raises:
-            DownloaderError: 下载失败
-        """
-        output_path = output_dir / f"{video_id}.m4a"
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # 显示完整 URL 供外部测试
-        logger.info(f"[tikhub] Full download URL:\n{audio_url}")
-
-        try:
-            # 使用独立的超时设置：连接超时 30s，读取超时 300s
-            timeout = httpx.Timeout(30.0, read=300.0)
-            headers = self._build_media_headers()
-
-            logger.info(f"[tikhub] Starting stream download...")
-
-            # 使用 stream 方式下载大文件
-            async with self.client.stream(
-                "GET", audio_url, headers=headers, timeout=timeout
-            ) as response:
-                logger.info(f"[tikhub] Got response: {response.status_code}")
-                response.raise_for_status()
-
-                total_size = int(response.headers.get("content-length", 0))
-                downloaded = 0
-                last_log_percent = 0
-
-                logger.info(
-                    f"[tikhub] File size: {total_size / 1024 / 1024:.1f}MB, "
-                    f"starting download to {output_path.name}"
-                )
-
-                logger.info("[tikhub] Opening file for writing...")
-                with open(output_path, "wb") as f:
-                    chunk_count = 0
-                    logger.info("[tikhub] Starting to iterate chunks...")
-
-                    try:
-                        async for chunk in response.aiter_bytes(chunk_size=65536):  # 64KB chunks
-                            if chunk_count == 0:
-                                logger.info(f"[tikhub] Received first chunk: {len(chunk)} bytes")
-
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            chunk_count += 1
-
-                            # 每 10 个 chunk（约 640KB）输出一次调试信息
-                            if chunk_count % 10 == 0:
-                                logger.info(
-                                    f"[tikhub] Downloaded {chunk_count} chunks, "
-                                    f"{downloaded / 1024 / 1024:.1f}MB"
-                                )
-
-                            # 每下载 20% 记录一次进度（INFO 级别）
-                            if total_size > 0:
-                                current_percent = int((downloaded / total_size) * 100)
-                                if current_percent >= last_log_percent + 20 or downloaded >= total_size:
-                                    logger.info(
-                                        f"[tikhub] Progress: {downloaded / 1024 / 1024:.1f}MB "
-                                        f"/ {total_size / 1024 / 1024:.1f}MB ({current_percent}%)"
-                                    )
-                                    last_log_percent = current_percent
-                    except Exception as iter_error:
-                        logger.error(f"[tikhub] Error during chunk iteration: {type(iter_error).__name__}: {iter_error}")
-                        raise
-
-                logger.info(f"[tikhub] Finished iterating, total chunks: {chunk_count}")
-
-            logger.info(
-                f"[tikhub] Download completed: {downloaded / 1024 / 1024:.1f}MB "
-                f"saved to {output_path.name}"
-            )
-            return output_path
-
-        except httpx.TimeoutException as e:
-            logger.error(f"[tikhub] Download timeout: {e}")
-            raise DownloaderError(
-                message=f"Audio download timeout after {e}",
-                error_code=ErrorCode.NETWORK_ERROR,
-                downloader=self.name,
-            ) from e
-
-        except httpx.HTTPStatusError as e:
-            status_code = e.response.status_code
-            logger.error(
-                f"[tikhub] HTTP error {status_code} while downloading audio"
-            )
-
-            # 403 错误表示本地 IP 问题，不应该尝试其他下载器
-            stop_fallback = (status_code == 403)
-            if stop_fallback:
-                logger.warning(
-                    f"[tikhub] HTTP 403 detected during audio download - local IP issue, "
-                    f"will not try other downloaders"
-                )
-
-            raise DownloaderError(
-                message=f"Audio download failed: HTTP {status_code}",
-                error_code=ErrorCode.NETWORK_ERROR,
-                downloader=self.name,
-                http_status_code=status_code,
-                stop_fallback=stop_fallback,
-            ) from e
-
-        except Exception as e:
-            error_msg = str(e) if str(e) else repr(e)
-            logger.error(
-                f"[tikhub] Download failed: {type(e).__name__}: {error_msg}",
-                exc_info=True
-            )
-            raise DownloaderError(
-                message=f"Audio download failed: {type(e).__name__}: {error_msg}",
-                error_code=ErrorCode.NETWORK_ERROR,
-                downloader=self.name,
-            ) from e
-
     async def _download_subtitle(
         self, subtitle_info: dict, output_dir: Path, video_id: str
     ) -> Optional[Path]:
@@ -875,17 +821,28 @@ class TikHubDownloader(BaseDownloader):
 
         TikHub 返回的是字幕 URL，需要下载并转换为 SRT 格式。
 
+        失败语义（#38 D2）：字幕轨存在但拉取/转换失败时抛出 DownloaderError，
+        由调用方把 has_transcript 保持为 None（未确认）并继续交付已成功的音频；
+        本方法绝不返回 None 把失败折叠成「无字幕」。
+
         Args:
             subtitle_info: 字幕信息字典
             output_dir: 输出目录
             video_id: 视频 ID（用于文件名）
 
         Returns:
-            下载的文件路径，失败返回 None
+            下载的文件路径
+
+        Raises:
+            DownloaderError: 字幕轨缺少 URL、拉取或转换失败
         """
         subtitle_url = subtitle_info.get("url")
         if not subtitle_url:
-            return None
+            raise DownloaderError(
+                message="Subtitle track has no download URL",
+                error_code=ErrorCode.DOWNLOAD_FAILED,
+                downloader=self.name,
+            )
 
         lang = subtitle_info.get("code", "unknown")
         output_path = output_dir / f"{video_id}.{lang}.srt"
@@ -905,16 +862,29 @@ class TikHubDownloader(BaseDownloader):
                 output_format="srt",
             )
 
-            if success:
-                logger.info(f"[tikhub] Subtitle saved to: {output_path}")
-                return output_path
-            else:
-                logger.warning("[tikhub] Failed to fetch subtitle")
-                return None
+            if not success:
+                raise DownloaderError(
+                    message="Subtitle fetch failed via TikHub conversion API",
+                    error_code=ErrorCode.DOWNLOAD_FAILED,
+                    downloader=self.name,
+                )
+
+            logger.info(f"[tikhub] Subtitle saved to: {output_path}")
+            return output_path
+
+        except DownloaderError:
+            raise
 
         except Exception as e:
-            logger.warning(f"[tikhub] Failed to download subtitle: {e}")
-            return None
+            logger.error(
+                f"[tikhub] Subtitle download failed unexpectedly: "
+                f"{type(e).__name__}: {e}"
+            )
+            raise DownloaderError(
+                message=f"Subtitle download failed: {type(e).__name__}: {e}",
+                error_code=ErrorCode.DOWNLOAD_FAILED,
+                downloader=self.name,
+            ) from e
 
     def should_retry(self, error: Exception) -> bool:
         """
