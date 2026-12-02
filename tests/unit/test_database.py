@@ -556,6 +556,31 @@ class TestFileRecordCRUD:
 # ==================== Task Tests ====================
 
 
+async def test_connect_normalizes_legacy_delayed_ip_ban_status(test_db: Database):
+    async with test_db.transaction() as connection:
+        await connection.execute(
+            "INSERT INTO tasks (id, video_id, video_url, status) VALUES (?, ?, ?, ?)",
+            ("legacy", "vid", "https://www.youtube.com/watch?v=vid", "delayed_ip_ban"),
+        )
+    await test_db.create_task(make_task(task_id="completed", status=TaskStatus.COMPLETED))
+
+    await test_db.disconnect()
+    await test_db.connect()
+
+    task = await test_db.get_task("legacy")
+    assert task is not None
+    assert task.status is TaskStatus.PENDING
+    tasks, total = await test_db.list_tasks()
+    assert total == 2
+    assert {task.id: task.status for task in tasks} == {
+        "legacy": TaskStatus.PENDING,
+        "completed": TaskStatus.COMPLETED,
+    }
+    pending, total = await test_db.list_tasks(status=TaskStatus.PENDING)
+    assert total == 1
+    assert [task.id for task in pending] == ["legacy"]
+
+
 class TestTaskCRUD:
     """Tests for task create/read/update/delete operations."""
 
@@ -691,17 +716,6 @@ class TestTaskStatusTransitions:
         result = await test_db.get_task("status_04")
         assert result is not None
         assert result.status == TaskStatus.CANCELLED
-
-    async def test_update_status_to_delayed_ip_ban(self, test_db: Database):
-        """Update task to delayed_ip_ban status."""
-        task = make_task(video_id="vid_status_05", task_id="status_05")
-        await test_db.create_task(task)
-
-        await test_db.update_task_status("status_05", TaskStatus.DELAYED_IP_BAN)
-
-        result = await test_db.get_task("status_05")
-        assert result is not None
-        assert result.status == TaskStatus.DELAYED_IP_BAN
 
     async def test_update_task_completed_with_files(self, test_db: Database):
         """Update task as completed with file references."""

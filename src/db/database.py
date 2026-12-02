@@ -170,17 +170,15 @@ class Database:
 
     async def _run_migrations(self) -> None:
         """Run database migrations for schema updates."""
-        # Check if tasks table exists
-        cursor = await self.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'"
-        )
-        tasks_table_exists = await cursor.fetchone()
+        # PRAGMA returns no columns when the tasks table does not exist yet.
+        cursor = await self.execute("PRAGMA table_info(tasks)")
+        column_names = {col["name"] for col in await cursor.fetchall()}
 
-        if tasks_table_exists:
-            # Get existing columns
-            cursor = await self.execute("PRAGMA table_info(tasks)")
-            columns = await cursor.fetchall()
-            column_names = {col["name"] for col in columns}
+        if column_names:
+            # Normalize tasks left behind by the retired IP ban status.
+            await self.execute(
+                "UPDATE tasks SET status = 'pending' WHERE status = 'delayed_ip_ban'"
+            )
 
             # Migration 1: Add priority column
             if "priority" not in column_names:

@@ -44,7 +44,7 @@ class CircuitBreaker:
     3. OPEN（熔断）：拒绝所有请求，等待超时
     4. 超时后 -> HALF_OPEN（半开）
     5. HALF_OPEN（半开）：允许少量请求测试
-       - 成功 -> CLOSED（恢复）
+       - 成功达到阈值 -> CLOSED（恢复）
        - 失败 -> OPEN（重新熔断）
     """
 
@@ -63,7 +63,7 @@ class CircuitBreaker:
             name: 熔断器名称（用于日志）
             failure_threshold: 连续失败阈值（达到后触发熔断）
             timeout: 熔断超时时间（秒）
-            half_open_max_calls: 半开状态最大允许调用次数
+            half_open_max_calls: 半开状态同时在途的最大探测次数
             success_threshold: 半开状态恢复所需的连续成功次数
         """
         self.name = name
@@ -107,32 +107,27 @@ class CircuitBreaker:
                     f"Circuit breaker is OPEN, remaining timeout: {self._remaining_timeout()}s"
                 )
 
-        # 2. 半开状态：检查调用次数限制
-        acquired_half_open = False
+        # 2. 半开状态：占用一个在途探测名额
+        probe_window = None
         if self.state == CircuitState.HALF_OPEN:
             if self.half_open_calls >= self.half_open_max_calls:
                 raise CircuitBreakerOpen(
                     "Circuit breaker is HALF_OPEN and max calls reached"
                 )
             self.half_open_calls += 1
-            acquired_half_open = True
+            probe_window = self.last_failure_time
 
         # 3. 执行调用
         try:
             result = func()
-            self._on_success()
+            self._on_success(probe_window)
             return result
         except Exception:
-            self._on_failure()
+            self._on_failure(probe_window)
             raise
-        except BaseException:
-            # KeyboardInterrupt/SystemExit 等属于 BaseException，不被上面的
-            # except Exception 捕获。若不归还半开名额，half_open_calls 会只增
-            # 不减，最终卡死在 HALF_OPEN（"max calls reached"）只能重启进程。
-            # 此类中断不代表下载器故障，因此既不计成功也不计失败，仅释放名额。
-            if acquired_half_open and self.state == CircuitState.HALF_OPEN:
+        finally:
+            if self._owns_probe_slot(probe_window):
                 self.half_open_calls -= 1
-            raise
 
     async def call_async(
         self,
@@ -166,42 +161,43 @@ class CircuitBreaker:
                     f"Circuit breaker is OPEN, remaining timeout: {self._remaining_timeout()}s"
                 )
 
-        # 2. 半开状态：检查调用次数限制
-        acquired_half_open = False
+        # 2. 半开状态：占用一个在途探测名额
+        probe_window = None
         if self.state == CircuitState.HALF_OPEN:
             if self.half_open_calls >= self.half_open_max_calls:
                 raise CircuitBreakerOpen(
                     "Circuit breaker is HALF_OPEN and max calls reached"
                 )
             self.half_open_calls += 1
-            acquired_half_open = True
+            probe_window = self.last_failure_time
 
         # 3. 执行调用
         try:
             result = await func(*args, **kwargs)
-            self._on_success()
+            self._on_success(probe_window)
             return result
         except Exception as error:
             if should_record_failure is None or should_record_failure(error):
-                self._on_failure()
-            elif acquired_half_open and self.state == CircuitState.HALF_OPEN:
-                self.half_open_calls -= 1
+                self._on_failure(probe_window)
             raise
-        except BaseException:
-            # asyncio.CancelledError（任务超时取消，见 worker.py 的 wait_for）
-            # 属于 BaseException，不被上面的 except Exception 捕获。若不归还半开
-            # 名额，half_open_calls 会只增不减，最终卡死在 HALF_OPEN
-            # （"max calls reached"）只能重启进程恢复。
-            # 取消不代表下载器故障，因此既不计成功也不计失败，仅释放名额。
-            if acquired_half_open and self.state == CircuitState.HALF_OPEN:
+        finally:
+            # 取消不是下载器故障，但也必须归还名额。
+            if self._owns_probe_slot(probe_window):
                 self.half_open_calls -= 1
-            raise
 
-    def _on_success(self) -> None:
+    def _owns_probe_slot(self, probe_window: Optional[datetime]) -> bool:
+        # 每次重新熔断都会记录新的时间戳对象；上一轮的回调不能占用新一轮的计数。
+        return (
+            self.state == CircuitState.HALF_OPEN
+            and probe_window is not None
+            and probe_window is self.last_failure_time
+        )
+
+    def _on_success(self, probe_window: Optional[datetime]) -> None:
         """处理调用成功。"""
         self.failure_count = 0
 
-        if self.state == CircuitState.HALF_OPEN:
+        if self._owns_probe_slot(probe_window):
             self.success_count += 1
             logger.debug(
                 f"[CircuitBreaker:{self.name}] Half-open success count: "
@@ -212,8 +208,11 @@ class CircuitBreaker:
             if self.success_count >= self.success_threshold:
                 self._transition_to_closed()
 
-    def _on_failure(self) -> None:
-        """处理调用失败。"""
+    def _on_failure(self, probe_window: Optional[datetime]) -> None:
+        """处理调用失败，忽略已失去当前窗口名额的探测。"""
+        if probe_window is not None and not self._owns_probe_slot(probe_window):
+            return
+
         self.failure_count += 1
         self.last_failure_time = datetime.now()
 
@@ -265,6 +264,7 @@ class CircuitBreaker:
     def _transition_to_open(self) -> None:
         """转换到 OPEN 状态。"""
         self.state = CircuitState.OPEN
+        self.half_open_calls = 0
         self.success_count = 0
         logger.warning(
             f"[CircuitBreaker:{self.name}] State: CLOSED -> OPEN "
@@ -284,6 +284,7 @@ class CircuitBreaker:
     def _transition_to_closed(self) -> None:
         """转换到 CLOSED 状态。"""
         self.state = CircuitState.CLOSED
+        self.half_open_calls = 0
         self.failure_count = 0
         self.success_count = 0
         logger.info(f"[CircuitBreaker:{self.name}] State: HALF_OPEN -> CLOSED (recovered)")
