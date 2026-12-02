@@ -12,6 +12,8 @@ from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlsplit
 
+from dotenv import dotenv_values
+
 # 添加 src 目录到 Python 路径
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
@@ -49,6 +51,11 @@ class ProductionConfigChecker:
                     key, value = line.split("=", 1)
                     self.config[key.strip()] = value.strip()
 
+        # 只调整 POT_PORT 的读取；语法错误被 dotenv 跳过时保留原值，供端口校验报错。
+        pot_port = dotenv_values(self.env_file, interpolate=False).get("POT_PORT")
+        if pot_port is not None:
+            self.config["POT_PORT"] = pot_port
+
         print(f"✓ 已加载 {len(self.config)} 个配置项\n")
 
     def print_header(self, title: str):
@@ -83,7 +90,15 @@ class ProductionConfigChecker:
             is_compose_service = urlsplit(pot_url).hostname == "pot-provider"
             probe_url = f"{pot_url}/ping"
             if is_compose_service:
-                pot_port = self.config.get("POT_PORT") or "4416"
+                pot_port = (self.config.get("POT_PORT") or "4416").lstrip("0")
+                if not (
+                    pot_port.isascii() and pot_port.isdecimal()
+                    and len(pot_port) <= 5 and int(pot_port) <= 65535
+                ):
+                    issue = "POT_PORT 必须是 1 到 65535 的十进制端口"
+                    self.issues.append(issue)
+                    print(issue)
+                    return False
                 probe_url = f"http://127.0.0.1:{pot_port}/ping"
                 print(f"Compose 容器内地址为 {pot_url}；宿主机改探 {probe_url}")
 
