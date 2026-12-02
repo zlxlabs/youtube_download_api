@@ -267,6 +267,70 @@ async def test_stale_probe_success_cannot_affect_later_half_open_window():
     assert cb.is_closed
 
 
+async def test_stale_async_probe_failure_does_not_touch_new_window():
+    cb = CircuitBreaker("t", timeout=0, half_open_max_calls=2, success_threshold=2)
+    cb.force_open()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def old_probe():
+        started.set()
+        await release.wait()
+        raise ValueError("stale failure")
+
+    pending = asyncio.create_task(cb.call_async(old_probe))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        with pytest.raises(ValueError, match="current failure"):
+            await cb.call_async(_fail_async(ValueError("current failure")))
+        assert cb.is_open
+        failure_time = cb.last_failure_time
+        assert cb.failure_count == 1
+
+        async def new_probe():
+            assert cb.half_open_calls == 1
+            release.set()
+            with pytest.raises(ValueError, match="stale failure"):
+                await pending
+            assert cb.state == CircuitState.HALF_OPEN
+            assert cb.half_open_calls == 1
+            assert cb.failure_count == 1
+            assert cb.last_failure_time is failure_time
+
+        await cb.call_async(new_probe)
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+
+    assert cb.half_open_calls == 0
+    await cb.call_async(_ok_async())
+    assert cb.is_closed
+
+
+def test_stale_sync_probe_failure_does_not_touch_new_window():
+    cb = CircuitBreaker("t", timeout=0, half_open_max_calls=2, success_threshold=2)
+    cb.force_open()
+    failure_time = None
+
+    def old_probe():
+        nonlocal failure_time
+        with pytest.raises(ValueError, match="current failure"):
+            cb.call(_fail_sync(ValueError("current failure")))
+        assert cb.is_open
+        failure_time = cb.last_failure_time
+        cb.call(_ok_sync())
+        raise ValueError("stale failure")
+
+    with pytest.raises(ValueError, match="stale failure"):
+        cb.call(old_probe)
+    assert cb.state == CircuitState.HALF_OPEN
+    assert cb.half_open_calls == 0
+    assert cb.failure_count == 0
+    assert cb.last_failure_time is failure_time
+    cb.call(_ok_sync())
+    assert cb.is_closed
+
+
 # ---------------------------------------------------------------------------
 # 关键回归：取消时归还半开名额（修复前会永久卡死）
 # ---------------------------------------------------------------------------

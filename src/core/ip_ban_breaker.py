@@ -151,11 +151,11 @@ class IPBanCircuitBreaker:
         获取距离上次尝试的时间（秒）。
 
         Returns:
-            距离上次尝试的秒数，如果没有尝试过返回 None
+            距离上次尝试的秒数（冷却锚在未来时为 0），没有时间锚则返回 None
         """
         if not self.last_attempt_at:
             return None
-        return int((datetime.now() - self.last_attempt_at).total_seconds())
+        return max(0, int((datetime.now() - self.last_attempt_at).total_seconds()))
 
     def get_estimated_recovery_time(
         self, min_wait_override: Optional[int] = None
@@ -405,8 +405,8 @@ class IPBanCircuitBreaker:
         延长当前熔断时间。
 
         从当前时刻和现有探测截止时间中较晚的一刻开始延长。
-        沿用持久化的 banned_at 作为最小等待窗口的起算点，使重启后仍能
-        得到相同的截止时间，无需为延长增加新的持久化字段。
+        保留真实熔断开始时间，用已有的 last_attempt_at 持久化冷却锚，
+        让不同任务共用延长后的冷却截止，同时保留各自的最小等待时间。
 
         Args:
             additional_duration: 额外延长的秒数（非正数不改变状态）
@@ -417,10 +417,10 @@ class IPBanCircuitBreaker:
         old_state = self.get_state()
         recovery_time = old_state.estimated_recovery_at
         assert recovery_time is not None, "Active IP ban has no recovery time"
-        self.banned_at = max(datetime.now(), recovery_time) + timedelta(
-            seconds=additional_duration - self.MIN_WAIT_BEFORE_RETRY
+        target_deadline = max(datetime.now(), recovery_time) + timedelta(
+            seconds=additional_duration
         )
-        self.last_attempt_at = None
+        self.last_attempt_at = target_deadline - timedelta(seconds=self.MAX_RETRY_INTERVAL)
 
         logger.info(
             f"Extending {self.current_level.value} by "
@@ -486,10 +486,8 @@ class IPBanCircuitBreaker:
             min_wait_override if min_wait_override is not None else self.MIN_WAIT_BEFORE_RETRY
         )
 
-        # 延长后时间锚可能在将来；实际门槛不能使用已截断为非负的展示时长。
-        time_since_ban = (
-            (datetime.now() - self.banned_at).total_seconds() if self.banned_at else 0
-        )
+        now = datetime.now()
+        time_since_ban = (now - self.banned_at).total_seconds() if self.banned_at else 0
         if time_since_ban < min_wait:
             remaining = min_wait - time_since_ban
             return (
@@ -497,13 +495,14 @@ class IPBanCircuitBreaker:
                 f"Minimum wait not reached: {int(remaining // 60)} minutes remaining",
             )
 
-        # 检查重试间隔
-        time_since_last = self.get_time_since_last_attempt()
-        if time_since_last is not None and time_since_last < self.MAX_RETRY_INTERVAL:
-            remaining = self.MAX_RETRY_INTERVAL - time_since_last
-            return (
-                False,
-                f"Too soon after last attempt: {remaining // 60} minutes remaining",
-            )
+        # 延长熔断时冷却锚可能在未来，放行判定不能使用截断后的展示时长。
+        if self.last_attempt_at is not None:
+            retry_after = self.last_attempt_at + timedelta(seconds=self.MAX_RETRY_INTERVAL)
+            if now < retry_after:
+                remaining = (retry_after - now).total_seconds()
+                return (
+                    False,
+                    f"Too soon after last attempt: {int(remaining // 60)} minutes remaining",
+                )
 
         return True, f"Allowed after {int(time_since_ban // 60)} minutes of ban"

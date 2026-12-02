@@ -123,7 +123,7 @@ class CircuitBreaker:
             self._on_success(probe_window)
             return result
         except Exception:
-            self._on_failure()
+            self._on_failure(probe_window)
             raise
         finally:
             if self._owns_probe_slot(probe_window):
@@ -178,7 +178,7 @@ class CircuitBreaker:
             return result
         except Exception as error:
             if should_record_failure is None or should_record_failure(error):
-                self._on_failure()
+                self._on_failure(probe_window)
             raise
         finally:
             # 取消不是下载器故障，但也必须归还名额。
@@ -208,8 +208,11 @@ class CircuitBreaker:
             if self.success_count >= self.success_threshold:
                 self._transition_to_closed()
 
-    def _on_failure(self) -> None:
-        """处理调用失败。"""
+    def _on_failure(self, probe_window: Optional[datetime]) -> None:
+        """处理调用失败，忽略已失去当前窗口名额的探测。"""
+        if probe_window is not None and not self._owns_probe_slot(probe_window):
+            return
+
         self.failure_count += 1
         self.last_failure_time = datetime.now()
 

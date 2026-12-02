@@ -54,7 +54,17 @@ async def test_ban_window_transition_clears_probe_lease(transition):
     else:
         await breaker.trigger_full_ban()
         breaker.last_attempt_at = datetime.now()
+        banned_at = breaker.banned_at
+        recovery_at = breaker.get_estimated_recovery_time()
+        assert recovery_at is not None
         await breaker.extend_ban(60)
+        extended_recovery_at = recovery_at + timedelta(seconds=60)
+        assert breaker.get_estimated_recovery_time() == extended_recovery_at
+        assert breaker.banned_at == banned_at
+        assert breaker.last_attempt_at == extended_recovery_at - timedelta(
+            seconds=breaker.MAX_RETRY_INTERVAL
+        )
+        return
 
     assert breaker.last_attempt_at is None
 
