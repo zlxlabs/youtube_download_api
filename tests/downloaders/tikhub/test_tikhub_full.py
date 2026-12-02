@@ -27,7 +27,7 @@ from src.downloaders.tikhub_downloader import TikHubDownloader
 
 
 async def test_full_download():
-    """测试完整的下载流程（仅字幕）。"""
+    """测试 web_v2 元数据、字幕目录及 SRT 下载。"""
     print("=" * 60)
     print("TikHub 下载器集成测试（仅字幕）")
     print("=" * 60)
@@ -46,7 +46,8 @@ async def test_full_download():
     # 加载配置
     print(f"\n加载配置...")
     settings = Settings()
-    print(f"  TikHub API Key: {settings.tikhub_api_key[:20] if settings.tikhub_api_key else 'None'}...")
+    if not settings.tikhub_api_key:
+        pytest.skip("TIKHUB_API_KEY 未配置")
     print(f"  HTTP Proxy: {settings.http_proxy or '(未设置)'}")
     print(f"  HTTPS Proxy: {settings.https_proxy or '(未设置)'}")
 
@@ -56,17 +57,13 @@ async def test_full_download():
     print(f"  下载器名称: {downloader.name}")
     print(f"  是否可用: {downloader.is_available}")
 
-    if not downloader.is_available:
-        print("[FAIL] TikHub 下载器不可用（API key 未配置）")
-        return
-
     # 开始下载
     print(f"\n开始下载测试...")
     print(f"  include_audio: False")
     print(f"  include_transcript: True")
 
     try:
-        result = await downloader.download(
+        result = await downloader.download_resources(
             video_url=video_url,
             video_id=video_id,
             output_dir=output_dir,
@@ -74,6 +71,9 @@ async def test_full_download():
             include_transcript=True,
         )
 
+        assert result.success
+        assert result.has_transcript is not None
+        assert bool(result.transcript_path) is result.has_transcript
         print(f"\n[OK] 下载成功!")
         print(f"\n下载结果:")
         print(f"  成功: {result.success}")
@@ -106,7 +106,7 @@ async def test_full_download():
         print(f"\n[FAIL] 下载失败: {type(e).__name__}: {e}")
         import traceback
         traceback.print_exc()
-        return
+        raise
 
     finally:
         # 关闭下载器

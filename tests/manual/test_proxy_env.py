@@ -15,6 +15,8 @@ from pathlib import Path
 
 import httpx
 
+TIKHUB_PROBE = "https://api.tikhub.io/api/v1/youtube/web_v2/get_video_info_v2?video_id=dQw4w9WgXcQ"
+
 # 设置标准输出编码为 UTF-8（Windows）
 if sys.platform == "win32":
     import codecs
@@ -64,14 +66,12 @@ async def test_httpx_client_with_env():
     print("httpx 客户端测试（使用环境变量）")
     print("=" * 60)
 
-    test_url = "https://api.tikhub.io/api/v1/youtube/web"
-
     try:
         # 默认客户端（会自动使用环境变量代理）
         async with httpx.AsyncClient(timeout=10.0) as client:
             print(f"\n测试 1: 默认配置（自动使用环境变量）")
-            print(f"正在连接: {test_url}")
-            response = await client.get(test_url)
+            print(f"正在连接: {TIKHUB_PROBE}")
+            response = await client.get(TIKHUB_PROBE)
             print(f"[OK] 连接成功: {response.status_code}")
     except httpx.ConnectError as e:
         print(f"[FAIL] 连接失败: {e}")
@@ -83,13 +83,11 @@ async def test_httpx_client_no_proxy():
     """测试 httpx 客户端明确禁用代理。"""
     print("\n测试 2: 明确禁用代理（trust_env=False）")
 
-    test_url = "https://api.tikhub.io/api/v1/youtube/web"
-
     try:
         # 禁用环境变量代理
         async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-            print(f"正在连接: {test_url}")
-            response = await client.get(test_url)
+            print(f"正在连接: {TIKHUB_PROBE}")
+            response = await client.get(TIKHUB_PROBE)
             print(f"[OK] 连接成功: {response.status_code}")
     except httpx.ConnectError as e:
         print(f"[FAIL] 连接失败: {e}")
@@ -99,18 +97,12 @@ async def test_httpx_client_no_proxy():
 
 async def test_httpx_client_explicit_proxy():
     """测试 httpx 客户端使用明确的代理配置。"""
-    print("\n测试 3: 明确指定代理（proxies={}）")
-
-    test_url = "https://api.tikhub.io/api/v1/youtube/web"
+    print("\n测试 3: 用显式直连传输禁用代理")
 
     try:
-        # 明确指定空代理（覆盖环境变量）
-        async with httpx.AsyncClient(
-            timeout=10.0,
-            proxies={}  # 空字典：覆盖环境变量，不使用代理
-        ) as client:
-            print(f"正在连接: {test_url}")
-            response = await client.get(test_url)
+        async with httpx.AsyncClient(timeout=10.0, transport=httpx.AsyncHTTPTransport()) as client:
+            print(f"正在连接: {TIKHUB_PROBE}")
+            response = await client.get(TIKHUB_PROBE)
             print(f"[OK] 连接成功: {response.status_code}")
     except httpx.ConnectError as e:
         print(f"[FAIL] 连接失败: {e}")
@@ -136,7 +128,7 @@ async def main():
     print("如果 '测试 1' 失败但 '测试 2/3' 成功，说明环境变量代理配置有问题")
     print("建议在 TikHubDownloader.__init__ 中:")
     print("  1. 如果 settings.http_proxy 为空，使用 trust_env=False")
-    print("  2. 或者使用 proxies={} 明确禁用代理")
+    print("  2. 或者使用 AsyncHTTPTransport() 显式直连")
 
 
 if __name__ == "__main__":
