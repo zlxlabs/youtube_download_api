@@ -1,5 +1,6 @@
 """Exercise webhook promises across the real task endpoint, SQLite and HTTP."""
 
+import asyncio
 import json
 
 import httpx
@@ -138,3 +139,52 @@ async def test_active_reuse_rejects_if_task_finishes_before_registration(webhook
     task = await db.get_task(task_id)
     assert task is not None and task.callback_url is None
     assert not outbound
+
+
+async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webhook_app, monkeypatch, tmp_path):
+    client, db, files, _, _, outbound = webhook_app
+    active = await client.post("/api/v1/tasks", json={
+        "video_url": "https://www.youtube.com/watch?v=video000456",
+        "callback_url": CALLBACK_URL,
+    })
+    assert active.status_code == 201
+    await db.get_or_create_video_resource(VIDEO_ID)
+    transcript = tmp_path / "captions.json"
+    transcript.write_bytes(b"[]")
+    await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
+
+    cache_inserted = asyncio.Event()
+    release_cache = asyncio.Event()
+    execute = db.execute
+
+    async def pause_after_cache_insert(sql, params=()):
+        cursor = await execute(sql, params)
+        if sql.lstrip().startswith("INSERT INTO tasks"):
+            cache_inserted.set()
+            await release_cache.wait()
+        return cursor
+
+    monkeypatch.setattr(db, "execute", pause_after_cache_insert)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as requests:
+        cached_request = requests.create_task(client.post("/api/v1/tasks", json={
+            "video_url": VIDEO_URL, "include_audio": False, "callback_url": CALLBACK_URL,
+        }))
+        await cache_inserted.wait()
+        conflict = await client.post("/api/v1/tasks", json={
+            "video_url": active.json()["video_url"], "callback_url": f"{CALLBACK_URL}-other",
+        })
+        release_cache.set()
+
+    assert conflict.status_code == 409
+    cached = cached_request.result()
+    assert cached.status_code == 201
+    assert cached.json()["cache_hit"] is True
+    task_id = cached.json()["task_id"]
+    assert (await client.get(f"/api/v1/tasks/{task_id}")).status_code == 200
+    task = await db.get_task(task_id)
+    assert task is not None
+    assert (task.callback_status, task.callback_attempts) == (CallbackStatus.SUCCESS, 1)
+    (delivery,) = outbound
+    assert (delivery.method, str(delivery.url), delivery.headers["x-task-id"]) == ("POST", CALLBACK_URL, task_id)
+    payload = json.loads(delivery.content)
+    assert (payload["task_id"], payload["video_id"], payload["status"]) == (task_id, VIDEO_ID, "completed")

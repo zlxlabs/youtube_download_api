@@ -262,10 +262,12 @@ class TaskService:
                                 """,
                                 (url, secret, active_task.id, url, secret),
                             )
-                            if cursor.rowcount != 1:
-                                raise CallbackConflictError(
-                                    "Active task no longer accepts this webhook or has a different webhook configured"
-                                )
+                        # A zero-row update is not a transaction failure: rolling back
+                        # here could undo another request's writes on the shared connection.
+                        if cursor.rowcount != 1:
+                            raise CallbackConflictError(
+                                "Active task no longer accepts this webhook or has a different webhook configured"
+                            )
                     logger.info(f"Found active task for video {video_id}: {active_task.id}")
                     response = await self._build_task_response(active_task)
                     response.message = "Task already in progress"

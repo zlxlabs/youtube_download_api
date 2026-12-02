@@ -5,6 +5,8 @@ import hashlib
 import hmac
 import json
 from datetime import datetime, timedelta, timezone
+
+import httpx
 import pytest
 
 from src.db.models import CallbackStatus, Task, TaskStatus, VideoResource
@@ -120,6 +122,45 @@ async def test_recovery_isolates_per_task_exception(test_db, monkeypatch):
         await test_db.update_callback_status(task.id, CallbackStatus.SUCCESS, 1)
         return True
 
-    monkeypatch.setattr(service, "send_callback", send)
+    monkeypatch.setattr(service, "_send_callback", send)
     assert await service.recover_pending_callbacks() == 2
     assert calls == ["broken", "healthy"]
+
+
+async def test_recovery_skips_snapshot_candidate_delivered_by_background_task(test_db, monkeypatch):
+    now = datetime.now(timezone.utc)
+    await _seed_task(test_db, "first", TaskStatus.COMPLETED, now - timedelta(minutes=1))
+    await _seed_task(test_db, "target", TaskStatus.COMPLETED, now)
+    service = CallbackService(test_db)
+    requests = []
+    status_after_background = None
+
+    async def receive(request):
+        nonlocal status_after_background
+        requests.append(request)
+        if request.headers["x-task-id"] == "first":
+            # Recovery already fetched both candidates, but is still sending the first.
+            await asyncio.create_task(service.send_cached_callback("target"))
+            delivered = await test_db.get_task("target")
+            status_after_background = delivered.callback_status
+        elif sum(req.headers["x-task-id"] == "target" for req in requests) > 1:
+            return httpx.Response(400)  # A duplicate POST would overwrite SUCCESS with FAILED.
+        return httpx.Response(204)
+
+    async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(receive)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: async_client(transport=transport, **kw))
+    async with asyncio.timeout(5):
+        processed = await service.recover_pending_callbacks()
+
+    assert status_after_background == CallbackStatus.SUCCESS
+    assert [req.headers["x-task-id"] for req in requests] == ["first", "target"]
+    for request, task_id in zip(requests, ("first", "target"), strict=True):
+        assert (request.method, str(request.url)) == ("POST", "https://example.test/hook")
+        payload = json.loads(request.content)
+        assert (payload["task_id"], payload["video_id"], payload["status"]) == (
+            task_id, f"video-{task_id}", "completed",
+        )
+    delivered = await test_db.get_task("target")
+    assert (delivered.callback_status, delivered.callback_attempts) == (CallbackStatus.SUCCESS, 1)
+    assert processed == 1
