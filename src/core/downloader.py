@@ -513,11 +513,13 @@ class YouTubeDownloader:
                 raise DownloadCancelledError("Download cancelled after audio download")
 
             # Step 2: Fetch subtitle via TikHub API (non-blocking, failure doesn't affect audio)
-            transcript_path = await self._fetch_subtitle_via_tikhub(
-                audio_result.raw_info,
-                output_dir,
-                audio_result.video_id,
-            )
+            try:
+                transcript_path = await self._fetch_subtitle_via_tikhub(
+                    audio_result.raw_info, output_dir, audio_result.video_id,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to fetch subtitle via TikHub: {e}")
+                transcript_path = None
 
             logger.info(f"Download completed: {audio_result.video_id}")
             logger.info(f"Audio: {audio_result.audio_path}")
@@ -561,42 +563,14 @@ class YouTubeDownloader:
         output_dir: Path,
         video_id: str,
     ) -> Optional[Path]:
-        """
-        Fetch subtitle via TikHub API.
-
-        This method is designed to be non-blocking and failure-safe.
-        Subtitle fetch failures only log warnings, they do NOT affect audio download.
-
-        Args:
-            raw_info: Raw yt-dlp video info containing subtitle URLs.
-            output_dir: Directory to save subtitle file.
-            video_id: YouTube video ID for filename.
-
-        Returns:
-            Path to saved subtitle file, or None if fetch failed or skipped.
-        """
-        try:
-            if not self._tikhub_service.is_available:
-                logger.info("TikHub API not configured, skipping subtitle fetch")
-                return None
-
-            transcript_path = await self._tikhub_service.fetch_best_subtitle(
-                info=raw_info,
-                output_dir=output_dir,
-                video_id=video_id,
-            )
-
-            if transcript_path:
-                logger.info(f"Subtitle fetched via TikHub: {transcript_path}")
-            else:
-                logger.warning(f"No subtitle available for video {video_id}")
-
-            return transcript_path
-
-        except Exception as e:
-            # Catch all exceptions to ensure subtitle failure doesn't affect audio
-            logger.warning(f"Failed to fetch subtitle via TikHub: {e}")
+        """Fetch the best known yt-dlp language without querying TikHub's directory."""
+        subtitles = self._tikhub_service.extract_subtitle_urls(raw_info)
+        if not subtitles:
             return None
+        language_code = subtitles[0].lang
+        output_path = output_dir / f"{video_id}.{language_code}.srt"
+        await self._tikhub_service.fetch_subtitle(video_id, language_code, output_path)
+        return output_path
 
     async def extract_transcript_only(
         self,

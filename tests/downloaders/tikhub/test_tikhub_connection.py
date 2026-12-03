@@ -11,7 +11,6 @@ pytestmark = pytest.mark.requires_external
 import asyncio
 import os
 import sys
-from pathlib import Path
 
 import httpx
 
@@ -21,9 +20,8 @@ if sys.platform == "win32":
     sys.stdout = codecs.getwriter("utf-8")(sys.stdout.buffer, errors="replace")
 
 # TikHub API 配置
-TIKHUB_API_KEY = "8p4MD000miJyswYg42K8nmQfwD1R0rf4rr0jmW3CjmFq/XQxdd1R/COJPg=="
-TIKHUB_BASE_URL = "https://api.tikhub.io/api/v1/youtube/web"
-TIKHUB_VIDEO_INFO_ENDPOINT = f"{TIKHUB_BASE_URL}/get_video_info"
+TIKHUB_BASE_URL = "https://api.tikhub.io/api/v1/youtube/web_v2"
+TIKHUB_VIDEO_INFO_ENDPOINT = f"{TIKHUB_BASE_URL}/get_video_info_v2"
 
 # 测试视频 ID
 VIDEO_ID = "ADW8IDQ-5Ws"
@@ -35,8 +33,9 @@ async def test_basic_connection():
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            print(f"正在连接: {TIKHUB_BASE_URL}")
-            response = await client.get(TIKHUB_BASE_URL)
+            print(f"正在连接: {TIKHUB_VIDEO_INFO_ENDPOINT}")
+            response = await client.get(TIKHUB_VIDEO_INFO_ENDPOINT, params={"video_id": VIDEO_ID})
+            assert response.status_code == 401, f"预期未鉴权返回 401，实际 {response.status_code}"
             print(f"[OK] 连接成功: {response.status_code}")
             return True
     except httpx.ConnectError as e:
@@ -49,22 +48,17 @@ async def test_basic_connection():
 
 
 async def test_video_info_api():
-    """测试视频信息 API（仅字幕）。"""
-    print("\n=== 测试 2: 视频信息 API（仅字幕）===")
+    """测试清洗后的 web_v2 视频信息。"""
+    print("\n=== 测试 2: 视频信息 API（web_v2）===")
 
-    params = {
-        "video_id": VIDEO_ID,
-        "url_access": "normal",
-        "lang": "zh-CN",
-        "videos": "false",
-        "audios": "false",
-        "subtitles": "true",  # 只请求字幕
-        "related": "false",
-    }
+    params = {"video_id": VIDEO_ID, "need_format": "true"}
+    api_key = os.environ.get("TIKHUB_API_KEY")
+    if not api_key:
+        pytest.skip("TIKHUB_API_KEY 未配置")
 
     headers = {
         "accept": "application/json",
-        "Authorization": f"Bearer {TIKHUB_API_KEY}",
+        "Authorization": f"Bearer {api_key}",
     }
 
     try:
@@ -90,21 +84,8 @@ async def test_video_info_api():
                     video_data = data.get("data", {})
                     print(f"\n视频信息:")
                     print(f"  标题: {video_data.get('title')}")
-                    print(f"  时长: {video_data.get('lengthSeconds')}秒")
-
-                    # 检查字幕
-                    subtitles = video_data.get("subtitles", {})
-                    print(f"\n字幕信息:")
-                    print(f"  errorId: {subtitles.get('errorId')}")
-
-                    items = subtitles.get("items", [])
-                    if items:
-                        print(f"  可用字幕数: {len(items)}")
-                        for item in items:
-                            print(f"    - {item.get('name')} ({item.get('code')})")
-                            print(f"      URL: {item.get('url')[:80]}...")
-                    else:
-                        print(f"  [FAIL] 无可用字幕")
+                    print(f"  时长: {video_data.get('length_seconds')}秒")
+                    print(f"  作者: {video_data.get('author') or video_data.get('channel_name')}")
 
                     return True
                 else:
@@ -146,9 +127,9 @@ async def test_with_proxy():
         try:
             async with httpx.AsyncClient(
                 timeout=10.0,
-                proxies=proxy_url
+                proxy=proxy_url
             ) as client:
-                response = await client.get(TIKHUB_BASE_URL)
+                response = await client.get(TIKHUB_VIDEO_INFO_ENDPOINT, params={"video_id": VIDEO_ID})
                 print(f"[OK] 通过代理连接成功: {response.status_code}")
                 return proxy_url
         except Exception as e:
@@ -164,8 +145,6 @@ async def main():
     print("TikHub API 连接诊断")
     print("=" * 60)
     print(f"测试视频: https://www.youtube.com/watch?v={VIDEO_ID}")
-    print(f"API Key: {TIKHUB_API_KEY[:20]}...")
-
     # 测试 1: 基本连接
     basic_ok = await test_basic_connection()
 

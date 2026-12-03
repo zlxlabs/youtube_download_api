@@ -15,14 +15,15 @@ fetch_metadata() catch 所有异常返回 None，内容级终态错误（视频�
 1. 回归锁定：确认"能判定的程度做不到就维持现状"这个决策没有被后续修改悄悄推翻。
 2. live_broadcast_content 显式置 None（"未知"，非"确认不是直播"）的新增字段。
 
-mock 的是最底层的 httpx.AsyncClient.get（TikHubDownloader.client.get），而不是
-_fetch_video_info 或 fetch_metadata 本身。
+成功场景使用 httpx.MockTransport 核对真实发出的请求；错误场景保留原回归。
 """
 
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import pytest_asyncio
 
 from src.config import Settings
 from src.downloaders.tikhub_downloader import TikHubDownloader
@@ -37,41 +38,74 @@ def settings() -> Settings:
     return Settings(api_key="test-key", wecom_webhook_url="", tikhub_api_key="tikhub-test-key")
 
 
-@pytest.fixture
-def downloader(settings: Settings) -> TikHubDownloader:
-    return TikHubDownloader(settings)
+@pytest_asyncio.fixture
+async def downloader(settings: Settings):
+    downloader = TikHubDownloader(settings)
+    try:
+        yield downloader
+    finally:
+        await downloader.close()
 
 
 class TestTikHubFetchMetadataSuccess:
     """成功路径：字段解析 + live_broadcast_content 显式置 None。"""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("author_field", ["author", "channel_name"])
     async def test_success_parses_fields_and_live_broadcast_content_is_none(
-        self, downloader: TikHubDownloader
+        self, downloader: TikHubDownloader, author_field: str
     ) -> None:
-        response = httpx.Response(
-            200,
-            json={
+        # https://api.tikhub.io/openapi.json：get_video_info_v2 在 need_format=true 时
+        # 将清洗后的 snake_case 字段放在 ResponseModel.data，而非原始 playerResponse。
+        requests = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={
                 "code": 200,
                 "data": {
+                    "video_id": TEST_VIDEO_ID,
                     "title": "Test Video",
-                    "channel": {"name": "Test Author", "id": "UC123"},
-                    "lengthSeconds": 120,
+                    author_field: "Test Author",
+                    "channel_id": "UC123",
+                    "length_seconds": 120,
+                    "live_status": "is_live",
+                    "description": "Test description",
+                    "upload_date": "2026-12-02",
+                    "view_count": 420,
+                    "thumbnails": [
+                        {"url": "https://i.ytimg.com/test-small.jpg", "width": 120, "height": 90},
+                        {"url": "https://i.ytimg.com/test.jpg", "width": 480, "height": 360},
+                    ],
                 },
-            },
-            request=httpx.Request("GET", TEST_VIDEO_URL),
-        )
-        downloader.client.get = AsyncMock(return_value=response)  # type: ignore[method-assign]
+            })
 
+        await downloader.client.aclose()
+        downloader.client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
         result = await downloader.fetch_metadata(TEST_VIDEO_URL, TEST_VIDEO_ID)
+        download = await downloader.download_resources(
+            TEST_VIDEO_URL, TEST_VIDEO_ID, output_dir=Path("unused"),
+            include_audio=False, include_transcript=False,
+        )
 
+        [request] = requests
+        assert request.method == "GET"
+        assert request.url.host == "api.tikhub.io"
+        assert request.url.path == "/api/v1/youtube/web_v2/get_video_info_v2"
+        assert dict(request.url.params) == {"video_id": TEST_VIDEO_ID, "need_format": "true"}
+        assert len(request.url.params.multi_items()) == 2
+        assert request.headers["Authorization"] == "Bearer tikhub-test-key"
         assert result is not None
         assert result["title"] == "Test Video"
         assert result["author"] == "Test Author"
         assert result["duration"] == 120
-        # TikHub 元数据响应不含直播状态字段：显式 None 表示"未知"，
-        # 让 DownloaderManager 的强制刷新兜底逻辑决定是否换下载器确认。
+        # 虽然响应有 live_status，仍保持未知，让 manager 沿用既有的判定链。
         assert result["live_broadcast_content"] is None
+        assert download.video_metadata.channel_id == "UC123"
+        assert download.video_metadata.description == "Test description"
+        assert download.video_metadata.upload_date == "2026-12-02"
+        assert download.video_metadata.view_count == 420
+        assert download.video_metadata.thumbnail == "https://i.ytimg.com/test.jpg"
 
 
 class TestTikHubFetchMetadataErrorsPreserveExistingBehavior:
@@ -124,7 +158,7 @@ class TestTikHubFetchMetadataAvailability:
     async def test_unavailable_without_api_key_returns_none(self) -> None:
         settings = Settings(api_key="test-key", wecom_webhook_url="", tikhub_api_key=None)
         downloader = TikHubDownloader(settings)
-
-        result = await downloader.fetch_metadata(TEST_VIDEO_URL, TEST_VIDEO_ID)
-
-        assert result is None
+        try:
+            assert await downloader.fetch_metadata(TEST_VIDEO_URL, TEST_VIDEO_ID) is None
+        finally:
+            await downloader.close()

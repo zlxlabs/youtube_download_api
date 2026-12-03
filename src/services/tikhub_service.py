@@ -1,23 +1,24 @@
 """
 TikHub API service for fetching YouTube subtitles.
 
-Uses TikHub's YouTube Web API to get subtitles, bypassing YouTube's rate limiting.
+Uses TikHub's YouTube Web V2 API to fetch subtitles by video and language.
 """
 
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
 from src.config import Settings
-from src.utils.logger import logger
 
 
-# TikHub API endpoint
-TIKHUB_SUBTITLE_API = "https://api.tikhub.io/api/v1/youtube/web/get_video_subtitles"
+TIKHUB_WEB_V2 = "https://api.tikhub.io/api/v1/youtube/web_v2"
+CAPTIONS = "get_video_captions"
+CAPTION_POLL_LIMIT = 10
+CAPTION_POLL_INTERVAL = 2
 
 # Subtitle language priority: Chinese > English > Others
 SUBTITLE_PRIORITY = [
@@ -26,10 +27,6 @@ SUBTITLE_PRIORITY = [
     "zh",       # Chinese (generic)
     "en",       # English
 ]
-
-# Maximum consecutive failures before giving up on subtitle fetching
-# This prevents trying all 150+ languages when TikHub API has a global issue
-MAX_CONSECUTIVE_FAILURES = 3
 
 # Non-transcript subtitle "languages" exposed by yt-dlp
 NON_TRANSCRIPT_LANGS = {
@@ -48,12 +45,54 @@ class SubtitleInfo:
 
 
 class TikHubError(Exception):
-    """Custom exception for TikHub API errors."""
+    """TikHub response does not satisfy the web_v2 contract."""
 
-    def __init__(self, message: str, status_code: Optional[int] = None):
-        self.message = message
-        self.status_code = status_code
-        super().__init__(message)
+
+async def request_web_v2(
+    client: httpx.AsyncClient, api_key: str | None, endpoint: str, params: dict[str, str]
+) -> Any:
+    if not api_key:
+        raise TikHubError("TikHub API key not configured")
+    response = await client.get(
+        f"{TIKHUB_WEB_V2}/{endpoint}", params=params,
+        headers={"accept": "application/json", "Authorization": f"Bearer {api_key}"},
+    )
+    response.raise_for_status()
+    try:
+        envelope = response.json()
+    except ValueError as exc:
+        raise TikHubError(f"{endpoint}: invalid JSON") from exc
+    if not isinstance(envelope, dict) or envelope.get("code") != 200 or "data" not in envelope:
+        raise TikHubError(f"{endpoint}: unsuccessful TikHub response")
+    return envelope["data"]
+
+
+async def fetch_caption_content(
+    client: httpx.AsyncClient, api_key: str | None, video_id: str, language_code: str
+) -> str:
+    payload = await request_web_v2(client, api_key, CAPTIONS, {
+        "video_id": video_id, "language_code": language_code, "format": "srt",
+    })
+    if isinstance(payload, dict) and payload.get("status") == "processing":
+        job_id = payload.get("job_id")
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise TikHubError("Caption job is processing without a job_id")
+        for _ in range(CAPTION_POLL_LIMIT):
+            await asyncio.sleep(CAPTION_POLL_INTERVAL)
+            result = await request_web_v2(client, api_key, "get_video_captions_result", {
+                "job_id": job_id, "format": "srt",
+            })
+            status = result.get("status") if isinstance(result, dict) else None
+            if status == "completed":
+                payload = result.get("content")
+                break
+            if status not in ("queued", "active"):
+                raise TikHubError(f"Unexpected caption job status: {status!r}")
+        else:
+            raise TikHubError(f"Caption job exceeded {CAPTION_POLL_LIMIT} polls")
+    if not isinstance(payload, str) or not payload.strip():
+        raise TikHubError("Missing SRT caption content")
+    return payload
 
 
 class TikHubService:
@@ -100,22 +139,23 @@ class TikHubService:
                 if url:
                     subtitles.append(SubtitleInfo(lang=lang, url=url, is_auto=False))
 
-        # Extract automatic captions
-        if info.get("automatic_captions"):
-            for lang, formats in info["automatic_captions"].items():
-                if not self._is_valid_subtitle_lang(lang):
-                    continue
-                # Skip if we already have manual subtitle for this language
-                if any(s.lang == lang and not s.is_auto for s in subtitles):
-                    continue
-                url = self._find_best_subtitle_url(formats)
-                if url:
-                    subtitles.append(SubtitleInfo(lang=lang, url=url, is_auto=True))
+        # yt-dlp also exposes machine-translated tracks and synthetic `-orig` keys.
+        # Use the original track's actual language, not a translation target/key.
+        for formats in info.get("automatic_captions", {}).values():
+            url = self._find_best_subtitle_url(formats)
+            if not url:
+                continue
+            query = parse_qs(urlparse(url).query)
+            lang = query.get("lang", [""])[0]
+            if self._is_valid_subtitle_lang(lang) and "tlang" not in query:
+                code = f"a.{lang}"
+                if not any(s.lang in (lang, code) for s in subtitles):
+                    subtitles.append(SubtitleInfo(lang=code, url=url, is_auto=True))
 
         # Sort by priority
         def priority_key(s: SubtitleInfo) -> tuple[int, int]:
             try:
-                lang_priority = SUBTITLE_PRIORITY.index(s.lang)
+                lang_priority = SUBTITLE_PRIORITY.index(s.lang.removeprefix("a."))
             except ValueError:
                 lang_priority = len(SUBTITLE_PRIORITY)
             # Prefer manual over auto
@@ -144,7 +184,7 @@ class TikHubService:
         """
         Find the best subtitle URL from available formats.
 
-        Prefers json3 format for TikHub API compatibility.
+        Prefers json3 format when extracting the original track language from its URL.
 
         Args:
             formats: List of subtitle format dictionaries.
@@ -155,7 +195,7 @@ class TikHubService:
         if not formats:
             return None
 
-        # Prefer json3 format (required by TikHub API)
+        # Prefer json3 format when identifying the original track.
         for fmt in formats:
             if fmt.get("ext") == "json3":
                 url = fmt.get("url")
@@ -171,157 +211,10 @@ class TikHubService:
         return None
 
     async def fetch_subtitle(
-        self,
-        subtitle_url: str,
-        output_path: Path,
-        output_format: str = "srt",
-    ) -> bool:
-        """
-        Fetch subtitle from TikHub API and save to file.
-
-        Args:
-            subtitle_url: YouTube subtitle URL from yt-dlp.
-            output_path: Path to save the subtitle file.
-            output_format: Output format (default: srt).
-
-        Returns:
-            True if subtitle was fetched successfully, False otherwise.
-        """
-        if not self.is_available:
-            logger.warning("TikHub API key not configured, skipping subtitle fetch")
-            return False
-
-        try:
-            # Build API request URL
-            params = {
-                "subtitle_url": subtitle_url,
-                "format": output_format,
-                "fix_overlap": "true",
-            }
-
-            api_url = f"{TIKHUB_SUBTITLE_API}?{urlencode(params)}"
-
-            # 详细日志：输出完整的 subtitle_url 以便调试
-            logger.info(f"TikHub API request - subtitle_url: {subtitle_url[:300]}...")
-            logger.debug(f"Fetching subtitle from TikHub API: {api_url[:100]}...")
-
-            # Make API request
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.get(
-                    api_url,
-                    headers={
-                        "accept": "application/json",
-                        "Authorization": f"Bearer {self.api_key}",
-                    },
-                )
-
-                if response.status_code != 200:
-                    logger.error(
-                        f"TikHub API returned status {response.status_code}: "
-                        f"{response.text[:200]}"
-                    )
-                    return False
-
-                data = response.json()
-
-            # Check API response
-            if data.get("code") != 200:
-                logger.error(f"TikHub API error: {data.get('message', 'Unknown error')}")
-                return False
-
-            # Extract subtitle content
-            subtitle_content = data.get("data")
-            if not subtitle_content:
-                logger.warning("TikHub API returned empty subtitle data")
-                return False
-
-            # Save subtitle file
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_text(subtitle_content, encoding="utf-8")
-
-            logger.info(f"Subtitle saved to: {output_path}")
-            return True
-
-        except httpx.TimeoutException as e:
-            logger.warning(f"TikHub API request timed out: {type(e).__name__} - {e}")
-            return False
-        except httpx.RequestError as e:
-            logger.warning(
-                f"TikHub API request failed: {type(e).__name__} - {e or 'No error message'}"
-            )
-            logger.debug(f"Request error details: {repr(e)}")
-            return False
-        except Exception as e:
-            logger.warning(
-                f"Failed to fetch subtitle via TikHub: {type(e).__name__} - {e}",
-                exc_info=True
-            )
-            return False
-
-    async def fetch_best_subtitle(
-        self,
-        info: dict[str, Any],
-        output_dir: Path,
-        video_id: str,
-    ) -> Optional[Path]:
-        """
-        Fetch the best available subtitle for a video.
-
-        Tries subtitles in priority order until one succeeds.
-
-        Args:
-            info: yt-dlp extracted video information.
-            output_dir: Directory to save subtitle file.
-            video_id: YouTube video ID for filename.
-
-        Returns:
-            Path to saved subtitle file, or None if all attempts failed.
-        """
-        if not self.is_available:
-            logger.warning("TikHub API key not configured, skipping subtitle fetch")
-            return None
-
-        # Extract available subtitle URLs
-        subtitle_infos = self.extract_subtitle_urls(info)
-
-        if not subtitle_infos:
-            logger.info(f"No subtitles available for video {video_id}")
-            return None
-
-        logger.info(
-            f"Found {len(subtitle_infos)} subtitle(s) for video {video_id}: "
-            f"{[s.lang for s in subtitle_infos]}"
-        )
-
-        # Try each subtitle in priority order
-        consecutive_failures = 0
-        for subtitle_info in subtitle_infos:
-            output_path = output_dir / f"{video_id}.{subtitle_info.lang}.srt"
-
-            logger.debug(
-                f"Trying to fetch subtitle: {subtitle_info.lang} "
-                f"(auto={subtitle_info.is_auto})"
-            )
-
-            success = await self.fetch_subtitle(
-                subtitle_url=subtitle_info.url,
-                output_path=output_path,
-            )
-
-            if success:
-                return output_path
-
-            # Track consecutive failures to detect global API issues
-            consecutive_failures += 1
-            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                logger.warning(
-                    f"TikHub API failed {consecutive_failures} times consecutively, "
-                    f"stopping further attempts for video {video_id}"
-                )
-                break
-
-            # Small delay between attempts
-            await asyncio.sleep(0.5)
-
-        logger.warning(f"Failed to fetch any subtitle for video {video_id}")
-        return None
+        self, video_id: str, language_code: str, output_path: Path
+    ) -> None:
+        """Fetch SRT for a known video and language, without probing the directory."""
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            content = await fetch_caption_content(client, self.api_key, video_id, language_code)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(content, encoding="utf-8")
