@@ -11,6 +11,7 @@ on:
       - '**.md'
       - 'docs/**'
       - '.github/**'
+      - 'tests/**'
   # 手动触发口:paths-ignore 排除了 .github/**,workflow 自身修复后需手动补发部署
   workflow_dispatch:
 
@@ -28,6 +29,9 @@ jobs:
       healthcheck_retries: 12
       healthcheck_interval: 5
       ci_templates_ref: v2
+      # 本地 registry 镜像源(可选输入):zlxlabs/ci-templates@v2 commit 07d738e01 build-deploy.yml:84-88 已声明;
+      # 目标机 n305 已配 hosts。build cache 走本地 registry,失败自动回退 ACR。
+      local_registry: zlx-vm-work-i7-ci-runner.taile9071.ts.net:5001
       environment: production                            # 只允许 main；同名 secret 以 Environment 值优先（#17）
     secrets:                                             # 逐个显式传,最小权限
       ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
