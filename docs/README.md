@@ -55,7 +55,6 @@
 |------|------|----------|----------|
 | [Rate Limiting](./troubleshooting/rate-limiting.md) | YouTube 风控机制深度解析，包含威胁图谱、防御策略、IP 信誉评分 | 限流问题 |
 | [Audio Download Stall](./troubleshooting/audio-download-stall.md) | TikHub 音频下载卡顿问题记录和解决方案，包含 Range 分段下载实现 | 下载卡顿 |
-| [Config Diagnosis](./troubleshooting/config-diagnosis.md) | 配置诊断脚本说明 | 配置问题 |
 
 ## 项目文档
 
@@ -64,8 +63,6 @@
 | 文档 | 说明 | 目标受众 |
 |------|------|----------|
 | [Project Requirements](./project/requirements.md) | 项目核心需求、背景信息、功能特性说明 | 项目经理、开发者 |
-| [Project Architecture](./project/architecture.md) | 系统架构概览，包含模块划分、技术栈、数据流 | 架构师、开发者 |
-| [Changelog](./project/changelog.md) | 项目变更日志，记录重要功能更新、Bug 修复、架构调整 | 所有相关人员 |
 
 ## 历史记录
 
@@ -74,8 +71,6 @@
 | 文档 | 说明 | 变更日期 |
 |------|------|----------|
 | [Retry Policy Change](./history/retry-policy-change.md) | 重试策略从 5 次重试调整为 1 次重试，以及任务优先级队列机制 | 2025-12-14 |
-| [Flexible Download Modes](./history/2025-12-13-flexible-download-modes.txt) | 支持灵活的下载模式（仅音频/仅字幕/完整模式） | 2025-12-13 |
-| [Adaptive Rate Limiting](./history/2025-12-14-adaptive-rate-limit.txt) | 引入自适应机制应对 YouTube 风控问题 | 2025-12-14 |
 
 ### 诊断报告归档
 
@@ -101,7 +96,6 @@
 | TikHub 集成 | [TikHub API](./integration/tikhub-api.md), [Audio Download Stall](./troubleshooting/audio-download-stall.md) |
 | Docker 优化 | [Docker Optimization](./development/docker-optimization.md) |
 | 任务优先级 | [Priority Design](./design/priority-design.md), [Priority Test Report](./design/priority-test-report.md) |
-| 配置问题 | [Config Diagnosis](./troubleshooting/config-diagnosis.md) |
 | 通知问题 | [WeChat Usage Guide](./user-guides/wechat-usage-guide.md) |
 | YouTube Data API | [YouTube Data API](./integration/youtube-data-api.md) |
 | 视频元数据 API | [Video Info API](./design/video-info-api.md) |
@@ -113,9 +107,9 @@
 | API 集成开发者 | [Client Guide](./user-guides/client-guide.md), [Priority Design](./design/priority-design.md), [Video Info API](./design/video-info-api.md) |
 | 运维人员 | [WeChat Usage Guide](./user-guides/wechat-usage-guide.md), [Docker Optimization](./development/docker-optimization.md), [Rate Limiting](./troubleshooting/rate-limiting.md) |
 | 开发者 | [Development Guide](./development/development.md), [Integration Guides](./integration/) |
-| 架构师 | [Design](./design/), [Project Architecture](./project/architecture.md) |
+| 架构师 | [Design](./design/) |
 | 测试工程师 | [Priority Test Report](./design/priority-test-report.md), [Diagnosis Reports](./history/diagnosis-archive/) |
-| 项目经理 | [Project Requirements](./project/requirements.md), [Changelog](./project/changelog.md) |
+| 项目经理 | [Project Requirements](./project/requirements.md) |
 
 ---
 
@@ -139,17 +133,14 @@
 - 使用小写英文字母
 - 用连字符（-）分隔单词
 - 历史文件使用 `YYYY-MM-DD-` 前缀
-- 禁止使用中文文件名
+- 历史遗留中文文件名不作为新文档命名范例
 
 ### 文档放置原则
 
-- **design/**：功能设计、架构方案
-- **integration/**：第三方服务集成
-- **troubleshooting/**：故障排查、问题解决
-- **history/**：历史变更记录、归档文档
-- **user-guides/**：面向用户的指南
-- **development/**：开发环境搭建、调试技巧
-- **project/**：项目需求、架构概览、变更日志
+- **architecture/**、**project/**：架构、需求等项目文档
+- **configuration/**、**development/**、**guides/**：配置、开发与指南
+- **design/**、**integration/**、**troubleshooting/**：设计、集成与故障排查
+- **history/**、**operations/**、**sessions/**、**user-guides/**、**playright/**：历史记录、运维、会话与用户指南
 
 ---
 
