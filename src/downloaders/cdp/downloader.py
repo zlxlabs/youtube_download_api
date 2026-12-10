@@ -565,10 +565,8 @@ class CDPDownloader(BaseDownloader):
         判断错误是否应该重试当前下载器。
 
         CDP 下载器的重试策略：
-        - 连接超时 → 重试
-        - 网络错误 → 重试
-        - 403 错误 → 不重试（降级）
-        - 其他错误 → 不重试（降级）
+        - CDP 连接/页面超时 → 重试
+        - 其余错误（含网络错误、403）→ 不重试（降级）
         """
         if isinstance(error, DownloaderError):
             # 超时错误可以重试

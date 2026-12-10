@@ -1,6 +1,7 @@
 """#51：在 HTTP 边界对照 TikHub web_v2 契约，保留 worker/SQLite 字幕三态回归。"""
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,13 +20,19 @@ from src.downloaders.manager import DownloaderManager
 from src.downloaders.tikhub_downloader import TikHubDownloader
 from src.utils.logger import logger as app_logger
 from src.services.file_service import FileService
-from src.services.tikhub_service import TikHubService
+from src.services.tikhub_service import TikHubError, TikHubService, fetch_caption_content
 
 TEST_VIDEO_ID = "dQw4w9WgXcQ"
 TEST_VIDEO_URL = f"https://www.youtube.com/watch?v={TEST_VIDEO_ID}"
 AUDIO_URL = "https://rr3---sn-test.googlevideo.com/videoplayback?id=test&ip=203.0.113.9"
 AUDIO_CONTENT = b"\x00\x00\x00\x20ftypM4A fake-audio-payload"
-SRT_CONTENT = "1\n00:00:01,000 --> 00:00:02,000\nhello from fixture\n"
+# 生产实测同步响应结构：data 是对象，SRT 位于 data.content（见 fixture）
+SYNC_CAPTIONS_FIXTURE = json.loads(
+    (Path(__file__).parent.parent / "fixtures" / "tikhub_web_v2_captions_sync.json").read_text(
+        encoding="utf-8"
+    )
+)
+SRT_CONTENT = SYNC_CAPTIONS_FIXTURE["data"]["content"]
 JOB_ID = "123e4567-e89b-12d3-a456-426614174000"
 WEB_V2 = "/api/v1/youtube/web_v2"
 
@@ -34,8 +41,9 @@ WEB_V2 = "/api/v1/youtube/web_v2"
 class FakeTikHubAPI:
     """https://api.tikhub.io/openapi.json: ResponseModel 包装四个 web_v2 端点。
 
-    端点的 description 给出目录、processing/job_id、queued/active/completed 示例；
-    同步 SRT 是文本，异步完成的 SRT 位于 data.content，streams_v2 的 URL 已解密。
+    同步 get_video_captions 生产实测返回对象（video_id/language_code/language_name/format/content，
+    见 tests/fixtures/tikhub_web_v2_captions_sync.json）；异步路径为 processing/job_id +
+    queued/active/completed，完成的 SRT 亦位于 data.content；streams_v2 的 URL 已解密。
     """
 
     subtitle_status: int = 200
@@ -101,7 +109,7 @@ class FakeTikHubAPI:
             assert params == {"video_id": video_id, "language_code": params["language_code"], "format": "srt"}
             if self.subtitle_status != 200:
                 return httpx.Response(self.subtitle_status)
-            payload = self.job_payload if self.job_payload is not None else SRT_CONTENT
+            payload = self.job_payload if self.job_payload is not None else SYNC_CAPTIONS_FIXTURE["data"]
         return httpx.Response(200, json={"code": 200, "data": payload})
 
     @property
@@ -511,3 +519,53 @@ async def test_service_and_ytdlp_fetch_known_language_without_probe(stack, monke
 
 def test_legacy_stream_download_method_removed() -> None:
     assert not hasattr(TikHubDownloader, "_download_audio")
+
+
+def _caption_client(data: object) -> httpx.AsyncClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"{WEB_V2}/get_video_captions"
+        return httpx.Response(200, json={"code": 200, "data": data})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.asyncio
+class TestSyncCaptionPayloadShapes:
+    async def test_sync_object_content_and_legacy_string_are_unwrapped(self, stack):
+        """生产实测：同步返回 data 为对象，SRT 位于 data.content；历史裸 str 仍兼容。"""
+        fixture_data = SYNC_CAPTIONS_FIXTURE["data"]
+        assert isinstance(fixture_data, dict)
+        assert fixture_data["format"] == "srt"
+        assert SRT_CONTENT.startswith("1\n00:00:01,000 --> 00:00:02,000\n")
+        path = await stack.manager.downloaders[0]._download_subtitle("en", stack.tmp, TEST_VIDEO_ID)
+        assert path.read_text(encoding="utf-8") == SRT_CONTENT
+        assert stack.fake.subtitle_requests == [
+            {"video_id": TEST_VIDEO_ID, "language_code": "en", "format": "srt"}
+        ]
+
+        async with _caption_client(SRT_CONTENT) as client:
+            content = await fetch_caption_content(client, "tikhub-test-key", TEST_VIDEO_ID, "en")
+        assert content == SRT_CONTENT
+
+    @pytest.mark.parametrize(
+        ("data", "shape"),
+        [
+            (
+                {"video_id": TEST_VIDEO_ID, "language_code": "en", "language_name": "English",
+                 "format": "srt"},
+                "data=dict keys=['format', 'language_code', 'language_name', 'video_id']",
+            ),
+            ({"content": "   "}, "data=dict keys=['content']"),
+            ([SRT_CONTENT], "data=list"),
+            (42, "data=int"),
+            (None, "data=NoneType"),
+            ("  ", "data=str"),
+        ],
+        ids=["missing-content", "blank-content", "list", "int", "null", "blank-string"],
+    )
+    async def test_missing_caption_content_reports_payload_shape(self, data, shape):
+        async with _caption_client(data) as client:
+            with pytest.raises(TikHubError) as failed:
+                await fetch_caption_content(client, "tikhub-test-key", TEST_VIDEO_ID, "en")
+        # 只带类型与 keys，不得把响应正文或敏感值写进错误消息
+        assert str(failed.value) == f"Missing SRT caption content ({shape})"

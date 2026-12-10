@@ -79,20 +79,29 @@ async def fetch_caption_content(
             raise TikHubError("Caption job is processing without a job_id")
         for _ in range(CAPTION_POLL_LIMIT):
             await asyncio.sleep(CAPTION_POLL_INTERVAL)
-            result = await request_web_v2(client, api_key, "get_video_captions_result", {
+            payload = await request_web_v2(client, api_key, "get_video_captions_result", {
                 "job_id": job_id, "format": "srt",
             })
-            status = result.get("status") if isinstance(result, dict) else None
+            status = payload.get("status") if isinstance(payload, dict) else None
             if status == "completed":
-                payload = result.get("content")
                 break
             if status not in ("queued", "active"):
                 raise TikHubError(f"Unexpected caption job status: {status!r}")
         else:
             raise TikHubError(f"Caption job exceeded {CAPTION_POLL_LIMIT} polls")
-    if not isinstance(payload, str) or not payload.strip():
-        raise TikHubError("Missing SRT caption content")
-    return payload
+
+    # web_v2 同步成功返回 data 为对象（video_id/language_code/format/content），
+    # 异步 completed 同样是对象，历史响应则是裸 SRT 字符串，两者都要吃下。
+    data = payload
+    content = data.get("content") if isinstance(data, dict) else data
+    if not isinstance(content, str) or not content.strip():
+        shape = (
+            f"{type(data).__name__} keys={sorted(data)}"
+            if isinstance(data, dict)
+            else type(data).__name__
+        )
+        raise TikHubError(f"Missing SRT caption content (data={shape})")
+    return content
 
 
 class TikHubService:
