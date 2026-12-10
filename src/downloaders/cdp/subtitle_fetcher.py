@@ -15,10 +15,27 @@ SUBTITLE_PRIORITY = ["zh-Hans", "zh-Hant", "zh", "en"]
 
 
 def describe_exception(error: Exception) -> str:
-    """保留异常类型；仅在消息非空时追加消息。"""
-    message = str(error)
-    name = type(error).__name__
-    return f"{name}: {message}" if message else name
+    """保留异常类型；消息非空时追加消息，并沿 cause 链展开底层原因。
+
+    httpx 在连接阶段只留下空消息的 `ConnectError`，真正的根因
+    （如 `httpcore.ConnectError(EndOfStream())`）仅在 `__cause__`/`__context__` 里，
+    因此不带显式抑制（`raise ... from None`）时一并展开，同名段去重、防环。
+    """
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        message = str(current)
+        name = type(current).__name__
+        segment = f"{name}: {message}" if message else name
+        if segment not in parts:
+            parts.append(segment)
+        cause = current.__cause__
+        if cause is None and not current.__suppress_context__:
+            cause = current.__context__
+        current = cause
+    return " <- ".join(parts)
 
 
 def _ms_to_srt_time(ms: int) -> str:
@@ -140,7 +157,10 @@ async def fetch_subtitle(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     try:
+        # 只在连接建立层做幂等重试（透明代理偶发 ConnectError(EndOfStream())）；
+        # 请求已发出后的异常不重试，避免重复拉取。
         async with httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(retries=2),
             cookies=_load_cookie_jar(cookie_file),
             follow_redirects=True,
             timeout=30.0,
