@@ -1,24 +1,43 @@
-# 调 Lane B 复用流水线(ci-templates @v2)。push main 自动 build→ACR→入 tailnet→SSH n305→探针→部署。
+# 调 Lane B 复用流水线(ci-templates @v2)，定时检查后按需部署。
 # 钉 @v2(不钉 @main)——一个坏 commit 不会扇出炸全舰队。
 # v1 停在 2026-08-14；v2 起于 c837cd6，含 oneshot 回滚修复与对账语义整改。
 name: deploy
 on:
-  push:
-    branches: [main]            # 本仓默认分支是 main
-    # 仅改 CI/文档不触发生产部署:改 workflow/文档不该扇出一次 D3 应用部署。
-    # 真实 src 改动(不在下列路径)照常部署。
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.github/**'
-      - 'tests/**'
-  # 手动触发口:paths-ignore 排除了 .github/**,workflow 自身修复后需手动补发部署
+  schedule:
+    - cron: '0 2,14 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: deploy-youtube-download-api
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
 jobs:
+  gate:
+    uses: zlxlabs/ci-templates/.github/workflows/release-train-gate.yml@v2
+    with:
+      verify_workflow: ci.yml
+      branch: main
+      host: ${{ vars.DEPLOY_HOST }}
+      ssh_user: ${{ vars.DEPLOY_USER }}
+      deploy_dir: /opt/media/youtube_download_api
+      ci_templates_ref: v2
+      force_deploy: ${{ github.event_name == 'workflow_dispatch' }}
+      environment: production
+    secrets:
+      SSH_DEPLOY_KEY: ${{ secrets.SSH_DEPLOY_KEY }}
+      KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+
   ship:
+    needs: gate
+    if: ${{ needs.gate.outputs.should_deploy == 'true' }}
     uses: zlxlabs/ci-templates/.github/workflows/build-deploy.yml@v2
     with:
+      deploy_sha: ${{ needs.gate.outputs.target_sha }}
       image_name: youtube-download-api                  # == ACR 镜像名 == 宿主 compose 的 image(crpi-.../zlx-personal/youtube-download-api)
       host: ${{ vars.DEPLOY_HOST }}
       ssh_user: ${{ vars.DEPLOY_USER }}
