@@ -16,6 +16,10 @@ permissions:
   actions: read
 
 jobs:
+  # release-train-gate.yml@v2（ci-templates commit 2b00290）通过 GitHub Compare API
+  # 校验 target_sha 严格 ahead 于主机 last_good_tag；behind/identical/diverged 跳过构建，
+  # API/SSH 异常 fail-closed，避免回退线上新版本或手动急修。
+  # schedule 不支持 paths-ignore；纯文档改动在每日两次低峰班次按 SHA 去重，属预期取舍。
   gate:
     uses: zlxlabs/ci-templates/.github/workflows/release-train-gate.yml@v2
     with:
