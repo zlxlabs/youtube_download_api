@@ -36,12 +36,43 @@ jobs:
       KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
       TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
 
-  ship:
+  verify-target:
     needs: gate
     if: ${{ needs.gate.outputs.should_deploy == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_deploy: ${{ steps.verify.outputs.should_deploy }}
+      target_sha: ${{ steps.verify.outputs.target_sha }}
+    steps:
+      - id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ needs.gate.outputs.target_sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          else
+            curl --fail --silent --show-error \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/heads/main" |
+              python3 -c 'import json, os, sys
+          tip = json.load(sys.stdin)["object"]["sha"]
+          target = os.environ["TARGET_SHA"]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("should_deploy=" + str(target == tip).lower(), file=output)
+              print("target_sha=" + target, file=output)'
+          fi
+
+  ship:
+    needs: verify-target
+    if: ${{ needs.verify-target.outputs.should_deploy == 'true' }}
     uses: zlxlabs/ci-templates/.github/workflows/build-deploy.yml@v2
     with:
-      deploy_sha: ${{ needs.gate.outputs.target_sha }}
+      deploy_sha: ${{ needs.verify-target.outputs.target_sha }}
       image_name: youtube-download-api                  # == ACR 镜像名 == 宿主 compose 的 image(crpi-.../zlx-personal/youtube-download-api)
       host: ${{ vars.DEPLOY_HOST }}
       ssh_user: ${{ vars.DEPLOY_USER }}
