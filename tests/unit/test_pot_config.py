@@ -178,6 +178,12 @@ def test_production_config_checker_defaults_missing_or_empty_pot_port(tmp_path: 
             )
 
 
+def test_cdp_downloader_has_no_manual_pot_request_bypass():
+    source = (Path(__file__).resolve().parents[2] / "src/downloaders/cdp/downloader.py").read_text(encoding="utf-8")
+    assert "_get_pot_token" not in source
+    assert "/get_pot" not in source
+
+
 # ---------------------------------------------------------------------------
 # Manual integration test entry point (requires real .env and POT server)
 # ---------------------------------------------------------------------------

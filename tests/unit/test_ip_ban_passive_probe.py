@@ -14,6 +14,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from src.core.ip_ban_breaker import IPBanCircuitBreaker
 from src.core.ip_ban_models import IPBanLevel
+from src.db.models import ErrorCode
+from src.downloaders.exceptions import DownloaderError
+from src.downloaders.models import DownloaderResult, VideoMetadata
 
 
 class TestIPBanCircuitBreaker:
@@ -173,6 +176,73 @@ class TestIPBanCircuitBreaker:
         # 还差 100s 左右到 7200s 窗口，remaining 应该落在这个量级，而不是 0
         # （用默认 min_wait=600 计算会得到 0，因为已经等了 7100s 远超 600s）
         assert 0 < remaining <= 110
+
+
+class TestPartialSuccess:
+    """测试部分成功功能"""
+
+    def test_downloader_result_partial_success(self):
+        """测试 DownloaderResult 部分成功标记"""
+        metadata = VideoMetadata(video_id="test123", title="Test Video")
+
+        result = DownloaderResult(
+            success=True,
+            partial_success=True,
+            downloader="ytdlp",
+            video_metadata=metadata,
+            audio_path=None,  # 音频失败
+            transcript_path="/tmp/test.srt",  # 字幕成功
+            has_transcript=True,
+            audio_error="IP_BANNED_403: HTTP 403 Forbidden",
+            audio_error_code="RATE_LIMITED",
+            failure_details={
+                "audio": {
+                    "requested": True,
+                    "success": False,
+                    "error": "IP_BANNED_403: HTTP 403 Forbidden",
+                },
+                "transcript": {
+                    "requested": True,
+                    "success": True,
+                    "error": None,
+                },
+            },
+        )
+
+        assert result.partial_success is True
+        assert result.audio_path is None
+        assert result.transcript_path is not None
+        assert result.audio_error is not None
+        assert result.failure_details is not None
+
+
+class TestDownloaderErrorOperation:
+    """测试 DownloaderError 的 operation 字段"""
+
+    def test_error_with_audio_operation(self):
+        """测试音频操作错误"""
+        error = DownloaderError(
+            message="HTTP 403 Forbidden",
+            error_code=ErrorCode.RATE_LIMITED,
+            downloader="ytdlp",
+            http_status_code=403,
+            operation="audio",
+        )
+
+        assert error.operation == "audio"
+        assert error.http_status_code == 403
+
+    def test_error_with_transcript_operation(self):
+        """测试字幕操作错误"""
+        error = DownloaderError(
+            message="HTTP 403 Forbidden",
+            error_code=ErrorCode.RATE_LIMITED,
+            downloader="ytdlp",
+            http_status_code=403,
+            operation="transcript",
+        )
+
+        assert error.operation == "transcript"
 
 
 class TestIPBanState:
