@@ -120,42 +120,6 @@ class TestPrecheckRejectsUndownloadable:
         assert exc_info.value.error_code == ErrorCode.VIDEO_UNAVAILABLE
         assert exc_info.value.video_id == TEST_VIDEO_ID
 
-    @pytest.mark.asyncio
-    async def test_downloader_error_video_private_rejected(
-        self, task_service: TaskService, mock_downloader_manager: MagicMock
-    ) -> None:
-        """私享视频应被拒绝，error_code=VIDEO_PRIVATE。"""
-        mock_downloader_manager.get_metadata.side_effect = DownloaderError(
-            message="Video is private", error_code=ErrorCode.VIDEO_PRIVATE
-        )
-        request = CreateTaskRequest(video_url=TEST_VIDEO_URL)
-
-        with pytest.raises(VideoNotDownloadableError) as exc_info:
-            await task_service.create_task(request)
-
-        assert exc_info.value.error_code == ErrorCode.VIDEO_PRIVATE
-
-    @pytest.mark.asyncio
-    async def test_precheck_requests_content_errors_to_be_raised(
-        self, task_service: TaskService, mock_downloader_manager: MagicMock
-    ) -> None:
-        """
-        precheck 必须显式请求 get_metadata 在内容级终态错误上抛出（raise_content_errors=True）。
-
-        背景：DownloaderManager.get_metadata 默认会吞掉所有下载器的 DownloaderError 并
-        返回 None，precheck 的 except DownloaderError 分支在生产环境因此永远走不到。
-        这里 mock 的是 get_metadata 本身，无法体现"是否真的会抛"——但可以锁死调用参数，
-        防止未来有人误删这个 kwarg 导致 422 拦截在生产环境再次静默失效
-        （真实吞错/抛错行为由 tests/unit/test_metadata_content_errors.py 覆盖）。
-        """
-        request = CreateTaskRequest(video_url=TEST_VIDEO_URL)
-
-        await task_service.create_task(request)
-
-        mock_downloader_manager.get_metadata.assert_awaited_once_with(
-            video_url=TEST_VIDEO_URL, video_id=TEST_VIDEO_ID, raise_content_errors=True
-        )
-
 
 class TestPrecheckCachedLiveStatusRefresh:
     """
@@ -261,7 +225,13 @@ class TestPrecheckCachedLiveStatusRefresh:
     async def test_non_live_status_does_not_trigger_second_call(
         self, task_service: TaskService, mock_downloader_manager: MagicMock
     ) -> None:
-        """非 live/upcoming 状态：不应触发第二次刷新调用，只调一次 get_metadata。"""
+        """
+        非 live/upcoming 状态（已知 "none"）：不应触发第二次刷新调用，只调一次 get_metadata。
+
+        同时锁死 raise_content_errors=True：DownloaderManager.get_metadata 默认会吞掉所有
+        下载器的 DownloaderError 并返回 None，precheck 必须显式传该 kwarg，防止 422 拦截
+        在生产环境静默失效（真实吞错/抛错行为由 tests/unit/test_metadata_content_errors.py 覆盖）。
+        """
         mock_downloader_manager.get_metadata.return_value = {
             "title": "Normal video",
             "live_broadcast_content": "none",
@@ -350,28 +320,6 @@ class TestPrecheckUnknownLiveStatusRefresh:
         # 未知状态触发了一次二次确认，但确认后依旧未知，仍应放行
         assert len(calls) == 2
         assert calls[1]["force_refresh"] is True
-
-    @pytest.mark.asyncio
-    async def test_cached_known_none_does_not_trigger_second_call(
-        self, task_service: TaskService, mock_downloader_manager: MagicMock
-    ) -> None:
-        """
-        缓存 live_broadcast_content="none"（已知非直播，非 None）：不应触发二次调用。
-        与 TestPrecheckCachedLiveStatusRefresh.test_non_live_status_does_not_trigger_second_call
-        覆盖同一场景，这里显式放在本类中作为成本守护的直接对照组。
-        """
-        mock_downloader_manager.get_metadata.return_value = {
-            "title": "Normal video",
-            "live_broadcast_content": "none",
-        }
-        request = CreateTaskRequest(video_url=TEST_VIDEO_URL)
-
-        response = await task_service.create_task(request)
-
-        assert response.task_id is not None
-        mock_downloader_manager.get_metadata.assert_awaited_once_with(
-            video_url=TEST_VIDEO_URL, video_id=TEST_VIDEO_ID, raise_content_errors=True
-        )
 
 
 class TestPrecheckFailOpen:

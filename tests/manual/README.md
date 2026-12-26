@@ -53,29 +53,6 @@ uv run python tests/manual/test_proxy_env.py
 uv run python tests/manual/test_tikhub_full.py
 ```
 
-### 5. test_retry_mechanism.py
-**功能**：测试下载器重试机制
-
-- 验证指数退避策略（1s, 2s, 4s）
-- 测试最大重试次数（3次）
-- 测试可重试/不可重试错误的处理
-- 演示 4 种场景：
-  - 场景 1：第一次成功（无重试）
-  - 场景 2：第 2 次重试成功
-  - 场景 3：达到最大重试次数
-  - 场景 4：不可重试的错误
-
-**运行**：
-```bash
-uv run python tests/manual/test_retry_mechanism.py
-```
-
-**预期输出**：
-- 场景 1：1 次调用，0 秒
-- 场景 2：3 次调用，~3 秒
-- 场景 3：4 次调用，~7 秒
-- 场景 4：1 次调用，0 秒
-
 ## 测试输出
 
 所有测试脚本的输出文件都会保存在 `tests/manual/output/` 目录下，该目录已被 `.gitignore` 忽略。

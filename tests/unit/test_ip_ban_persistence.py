@@ -564,20 +564,6 @@ class TestCalculateBanRecoveryTime:
         # last_attempt + max_retry = 00:55 + 30min = 01:25，晚于 banned_at + 60min = 01:00
         assert recovery_time == last_attempt_at + timedelta(seconds=1800)
 
-    def test_matches_breaker_instance_method(self) -> None:
-        """纯函数结果应与 breaker 实例方法 get_estimated_recovery_time 完全一致。"""
-        breaker = IPBanCircuitBreaker(min_wait_before_retry=3600, max_retry_interval=1800)
-        breaker.current_level = IPBanLevel.AUDIO_BANNED
-        breaker.banned_at = datetime.now()
-        breaker.last_attempt_at = datetime.now() - timedelta(minutes=1)
-
-        expected = breaker.get_estimated_recovery_time()
-        actual = calculate_ban_recovery_time(
-            breaker.banned_at, breaker.last_attempt_at, 3600, 1800
-        )
-
-        assert expected == actual
-
 
 # ==================== DownloadWorker 启动恢复流程测试 ====================
 

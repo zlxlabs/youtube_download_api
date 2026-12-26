@@ -42,13 +42,6 @@ class FakeBrokenPage:
         raise ConnectionError("CDP session lost")
 
 
-def test_safe_is_closed_helper_exists(simulator: HumanBehaviorSimulator):
-    """_safe_is_closed 必须作为公开（内部）helper 存在。"""
-    assert hasattr(simulator, "_safe_is_closed"), (
-        "需要 _safe_is_closed 容错判断方法"
-    )
-
-
 def test_safe_is_closed_returns_true_for_closed(simulator: HumanBehaviorSimulator):
     assert simulator._safe_is_closed(FakeClosedPage()) is True
 

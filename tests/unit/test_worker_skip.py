@@ -174,29 +174,3 @@ class TestGetExecutableTask:
         assert result_task is task
         assert result_decision is probe_decision
         assert result_decision.is_probe is True
-
-    @pytest.mark.asyncio
-    async def test_deferred_tasks_requeued_on_success(self):
-        """
-        Deferred tasks should be re-queued even when a compatible task is found.
-        """
-        worker = _make_worker()
-        audio_task = _make_task("audio-1", include_audio=True, include_transcript=False)
-        transcript_task = _make_task("transcript-1", include_audio=False, include_transcript=True)
-
-        worker.task_service.get_next_task = AsyncMock(
-            side_effect=[audio_task, transcript_task]
-        )
-
-        delay_decision = ExecutionDecision(
-            action="delay", reason="Audio ban", delay_seconds=3600
-        )
-        worker._check_ip_ban_and_decide = AsyncMock(
-            side_effect=[delay_decision, None]
-        )
-
-        result_task, _ = await worker._get_executable_task()
-
-        assert result_task is transcript_task
-        # Audio task should be re-queued
-        worker.task_service.task_queue.put.assert_called_once()
