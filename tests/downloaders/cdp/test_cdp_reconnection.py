@@ -11,6 +11,7 @@ import pytest
 
 from src.config import Settings
 from src.downloaders.cdp.downloader import CDPDownloader
+from src.downloaders.cdp.models import CDPHealthStatus
 
 
 @pytest.fixture
@@ -22,6 +23,31 @@ def settings():
         cdp_urls="http://localhost:9222",
         cdp_timeout=10,
     )
+
+
+@pytest.mark.asyncio
+async def test_cdp_health_check_returns_status(settings, monkeypatch):
+    downloader = CDPDownloader(settings)
+    monkeypatch.setattr(CDPDownloader, "_last_health_check", 0)
+    monkeypatch.setattr(CDPDownloader, "_circuit_breaker_state", "CLOSED")
+    monkeypatch.setattr(CDPDownloader, "_health_check_failures", 0)
+    monkeypatch.setattr(CDPDownloader, "_circuit_open_until", 0)
+    browser = MagicMock()
+    context = AsyncMock()
+    browser.new_context = AsyncMock(return_value=context)
+    get_browser = AsyncMock(return_value=(browser, settings.cdp_url_list[0]))
+    monkeypatch.setattr(downloader, "_get_browser", get_browser)
+
+    status = await downloader.health_check()
+
+    get_browser.assert_awaited_once()
+    context.close.assert_awaited_once()
+    assert isinstance(status, CDPHealthStatus)
+    assert status.is_healthy is True
+    assert status.last_check_time > 0
+    assert status.consecutive_failures == 0
+    assert status.circuit_state == "CLOSED"
+    assert status.circuit_open_until == 0
 
 
 @pytest.mark.asyncio
