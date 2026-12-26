@@ -7,7 +7,7 @@ CDP 人类行为模拟单元测试。
 import asyncio
 import pytest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from src.config import Settings
 from src.downloaders.cdp.human_behavior import HumanBehaviorSimulator
@@ -121,8 +121,12 @@ class TestSleepWithPageCheck:
         page.is_closed = MagicMock(return_value=False)
 
         sleep = AsyncMock()
+        sequence = MagicMock()
+        sequence.attach_mock(page.is_closed, "closed")
+        sequence.attach_mock(sleep, "sleep")
         monkeypatch.setattr(asyncio, "sleep", sleep)
         await simulator._sleep_with_page_check(page, 1.0, "test_video", check_interval=0.5)
+        assert sequence.mock_calls == [call.closed(), call.sleep(0.5), call.closed(), call.sleep(0.5)]
         assert sleep.await_args_list == [((0.5,),), ((0.5,),)]
         assert page.is_closed.call_count == 2
 
@@ -142,8 +146,12 @@ class TestSleepWithPageCheck:
         page.is_closed = MagicMock(side_effect=is_closed_side_effect)
 
         sleep = AsyncMock()
+        sequence = MagicMock()
+        sequence.attach_mock(page.is_closed, "closed")
+        sequence.attach_mock(sleep, "sleep")
         monkeypatch.setattr(asyncio, "sleep", sleep)
         await simulator._sleep_with_page_check(page, 5.0, "test_video", check_interval=0.3)
+        assert sequence.mock_calls == [call.closed(), call.sleep(0.3), call.closed(), call.sleep(0.3), call.closed()]
         assert sleep.await_args_list == [((0.3,),), ((0.3,),)]
         assert page.is_closed.call_count == 3
 

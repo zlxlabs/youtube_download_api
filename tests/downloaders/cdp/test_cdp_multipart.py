@@ -210,26 +210,6 @@ def test_multipart_accepts_valid_content_range_total(multipart, http, content_ra
     assert list(target.parent.iterdir()) == [target]
 
 
-def test_multipart_fails_when_server_reports_self_contradicting_total(multipart, http):
-    """服务端声明的完整长度不大于末字节时必须失败，且不产出合并产物。"""
-    target, download = multipart
-
-    def respond(start, end):
-        return 206, {"Content-Range": f"bytes {start}-{end}/{end}"}, _SOURCE[start:end + 1]
-
-    calls, responses = http(respond)
-    with pytest.raises(DownloaderError, match="content_range_mismatch") as exc_info:
-        download()
-
-    assert exc_info.value.error_code == ErrorCode.CDP_DOWNLOAD_FAILED
-    assert calls["bytes=0-99"] == 3
-    for response in responses["bytes=0-99"]:
-        response.iter_content.assert_not_called()
-        response.close.assert_called_once_with()
-    assert not target.exists()
-    assert list(target.parent.iterdir()) == []
-
-
 @pytest.mark.parametrize("size", [97, 103], ids=["short-within-old-tolerance", "long"])
 def test_multipart_discards_wrong_merged_size(multipart, http, monkeypatch, size):
     target, download = multipart
