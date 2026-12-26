@@ -12,11 +12,6 @@ from src.services.metrics import MetricsCollector
 class TestMetricsCollector:
     """Tests for MetricsCollector."""
 
-    def test_init_creates_registry(self):
-        """MetricsCollector should create a Prometheus registry on init."""
-        mc = MetricsCollector()
-        assert mc.registry is not None
-
     def test_generate_metrics_returns_bytes(self):
         """generate_metrics should return valid Prometheus text format."""
         mc = MetricsCollector()

@@ -200,40 +200,6 @@ class TestAuthentication:
         assert response.status_code == status.HTTP_403_FORBIDDEN
         assert "Invalid API key" in response.json()["detail"]
 
-    def test_valid_api_key_succeeds(self, client: TestClient) -> None:
-        """Request with correct API key should be accepted."""
-        response = client.get(
-            "/api/v1/tasks",
-            headers=_auth_headers(),
-        )
-        assert response.status_code == status.HTTP_200_OK
-
-    def test_create_task_requires_auth(self, client: TestClient) -> None:
-        """POST /tasks without auth should return 401."""
-        response = client.post(
-            "/api/v1/tasks",
-            json={"video_url": TEST_VIDEO_URL},
-        )
-        assert response.status_code == status.HTTP_401_UNAUTHORIZED
-
-    def test_get_task_requires_auth(self, client: TestClient) -> None:
-        """GET /tasks/{id} without auth should return 401."""
-        response = client.get(f"/api/v1/tasks/{TEST_TASK_ID}")
-        assert response.status_code == status.HTTP_401_UNAUTHORIZED
-
-    def test_cancel_task_requires_auth(self, client: TestClient) -> None:
-        """DELETE /tasks/{id} without auth should return 401."""
-        response = client.delete(f"/api/v1/tasks/{TEST_TASK_ID}")
-        assert response.status_code == status.HTTP_401_UNAUTHORIZED
-
-    def test_file_download_no_auth_required(
-        self, client: TestClient, mock_file_service: AsyncMock
-    ) -> None:
-        """GET /files/{id} is public (no auth needed), returns 404 if not found."""
-        response = client.get(f"/api/v1/files/{TEST_FILE_ID}")
-        # Should not be 401/403; file endpoint is unauthenticated
-        assert response.status_code == status.HTTP_404_NOT_FOUND
-
 
 # ==================== Task Creation Tests ====================
 

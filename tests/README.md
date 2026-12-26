@@ -22,14 +22,12 @@ tests/
 ├── integration/                     # 集成测试
 │   ├── test_priority_integration.py # 优先级集成
 │   ├── test_scenario_priority.py    # 场景优先级
-│   ├── test_simple.py              # 配置检查
 │   └── test_youtube_data_api_integration.py  # YouTube Data API 集成
 │
 ├── downloaders/                     # 下载器测试
 │   ├── cdp/                        # CDP 下载器测试
 │   │   ├── test_cdp_human_behavior.py
 │   │   ├── test_cdp_human_behavior_integration.py
-│   │   ├── test_cdp_isolation.py
 │   │   ├── test_cdp_multipart.py
 │   │   ├── test_cdp_pause_control.py
 │   │   ├── test_cdp_reconnection.py
@@ -51,7 +49,6 @@ tests/
 └── manual/                          # 手动测试脚本（诊断用）
     ├── README.md                   # 手动测试说明
     ├── test_proxy_env.py           # 代理环境诊断
-    ├── test_retry_mechanism.py     # 重试机制测试
     ├── test_cdp_manual.py          # CDP 手动测试
     └── test_cdp_human_behavior_manual.py  # CDP 人类行为手动测试
 ```
@@ -212,7 +209,6 @@ test_priority.py
 - `test_db`：测试数据库
 - `file_service`：文件服务
 - `mock_downloader`：模拟下载器
-- `mock_notifier`：模拟通知服务
 
 示例：
 ```python

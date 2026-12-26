@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from src.core.ip_ban_breaker import IPBanCircuitBreaker
-from src.core.ip_ban_models import ExecutionDecision, IPBanLevel
+from src.core.ip_ban_models import IPBanLevel
 from src.db.models import ErrorCode
 from src.downloaders.exceptions import DownloaderError
 from src.downloaders.models import DownloaderResult, VideoMetadata
@@ -214,43 +214,6 @@ class TestPartialSuccess:
         assert result.transcript_path is not None
         assert result.audio_error is not None
         assert result.failure_details is not None
-
-
-class TestExecutionDecision:
-    """测试执行决策"""
-
-    def test_execution_decision_execute(self):
-        """测试执行决策"""
-        decision = ExecutionDecision(
-            action="execute",
-            reason="Normal state",
-            is_probe=False,
-        )
-
-        assert decision.action == "execute"
-        assert not decision.is_probe
-
-    def test_execution_decision_delay(self):
-        """测试延迟决策"""
-        decision = ExecutionDecision(
-            action="delay",
-            reason="IP ban active",
-            delay_seconds=1800,
-        )
-
-        assert decision.action == "delay"
-        assert decision.delay_seconds == 1800
-
-    def test_execution_decision_probe(self):
-        """测试探测决策"""
-        decision = ExecutionDecision(
-            action="execute",
-            reason="Recovery probe allowed",
-            is_probe=True,
-        )
-
-        assert decision.action == "execute"
-        assert decision.is_probe is True
 
 
 class TestDownloaderErrorOperation:

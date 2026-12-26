@@ -97,6 +97,21 @@ def notification_service(mock_notifier, mock_db):
     return service
 
 
+@pytest.mark.asyncio
+async def test_cdp_notification_methods_send_markdown(notification_service, mock_notifier):
+    await notification_service.notify_cdp_connection_failed("connection error", "http://cdp:9222")
+    assert mock_notifier.send_markdown.call_count == 1
+    assert "connection error" in mock_notifier.send_markdown.call_args.kwargs["content"]
+
+    await notification_service.notify_cdp_circuit_breaker_open(3, 2000000000)
+    assert mock_notifier.send_markdown.call_count == 2
+    assert "3" in mock_notifier.send_markdown.call_args.kwargs["content"]
+
+    await notification_service.notify_cdp_recovered()
+    assert mock_notifier.send_markdown.call_count == 3
+    assert "恢复" in mock_notifier.send_markdown.call_args.kwargs["content"]
+
+
 class TestNotifyCompleted:
     """Tests for task completion notifications."""
 

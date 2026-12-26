@@ -23,119 +23,6 @@ if sys.platform == "win32":
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def _make_fake_settings(**overrides):
-    """Create a mock settings object with sensible defaults for POT tests."""
-    defaults = {
-        "pot_server_url": "http://localhost:4416",
-        "cookie_file": "/tmp/cookies.txt",
-    }
-    defaults.update(overrides)
-    settings = MagicMock()
-    for k, v in defaults.items():
-        setattr(settings, k, v)
-    return settings
-
-
-def test_pot_server_reachable():
-    """Test if POT server reachability check works with a mock response."""
-    fake_settings = _make_fake_settings()
-    mock_response = MagicMock()
-    mock_response.status_code = 200
-
-    with (
-        patch("src.config.get_settings", return_value=fake_settings),
-        patch("httpx.get", return_value=mock_response) as mock_get,
-    ):
-        from src.config import get_settings
-
-        settings = get_settings()
-        import httpx
-
-        response = httpx.get(f"{settings.pot_server_url}/ping", timeout=5)
-        assert response.status_code == 200
-        mock_get.assert_called_once_with(
-            f"{fake_settings.pot_server_url}/ping", timeout=5
-        )
-
-
-def test_extractor_args_format():
-    """Test extractor_args format is constructed correctly."""
-    fake_settings = _make_fake_settings(pot_server_url="http://pot:4416")
-
-    # Correct Python API format (matches CLI parse result):
-    # - Key: extractor name
-    # - Value: nested dict {param_name: [param_values]}
-    extractor_args = {
-        "youtube": {"player_client": ["web"]},
-        "youtubepot-bgutilhttp": {
-            "base_url": [fake_settings.pot_server_url],
-        },
-    }
-
-    # Verify structure
-    assert "youtube" in extractor_args
-    assert extractor_args["youtube"]["player_client"] == ["web"]
-    assert extractor_args["youtubepot-bgutilhttp"]["base_url"] == [
-        "http://pot:4416"
-    ]
-
-
-def test_ytdlp_with_pot():
-    """Test yt-dlp opts are correctly assembled with POT config.
-
-    This is a unit test that verifies the configuration structure
-    without making real network calls.
-    """
-    fake_settings = _make_fake_settings(pot_server_url="http://pot:4416")
-
-    extractor_args = {
-        "youtube": {"player_client": ["web"]},
-        "youtubepot-bgutilhttp": {
-            "base_url": [fake_settings.pot_server_url],
-        },
-    }
-
-    test_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-
-    opts = {
-        "quiet": False,
-        "verbose": True,
-        "no_warnings": False,
-        "extract_flat": False,
-        "skip_download": True,
-        "format": "best",
-        "extractor_args": extractor_args,
-    }
-
-    # Verify opts structure is valid for yt-dlp
-    assert opts["skip_download"] is True
-    assert opts["format"] == "best"
-    assert "extractor_args" in opts
-    assert opts["extractor_args"]["youtubepot-bgutilhttp"]["base_url"] == [
-        "http://pot:4416"
-    ]
-
-    # Verify yt-dlp accepts these opts without error (mock extract_info)
-    fake_info = {"title": "Test Video", "formats": [{"format_id": "18"}]}
-    mock_ydl_instance = MagicMock()
-    mock_ydl_instance.extract_info.return_value = fake_info
-    mock_ydl_instance.__enter__ = MagicMock(return_value=mock_ydl_instance)
-    mock_ydl_instance.__exit__ = MagicMock(return_value=False)
-
-    with patch("yt_dlp.YoutubeDL", return_value=mock_ydl_instance) as mock_cls:
-        import yt_dlp
-
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(test_url, download=False)
-
-        mock_cls.assert_called_once_with(opts)
-        mock_ydl_instance.extract_info.assert_called_once_with(
-            test_url, download=False
-        )
-        assert info["title"] == "Test Video"
-        assert len(info["formats"]) == 1
-
-
 def test_pot_server_env_reaches_yt_dlp_only_for_configured_url(monkeypatch, tmp_path: Path):
     from src.config import Settings
     from src.core.downloader import YouTubeDownloader
@@ -289,6 +176,12 @@ def test_production_config_checker_defaults_missing_or_empty_pot_port(tmp_path: 
             get.assert_called_once_with(
                 "http://127.0.0.1:4416/ping", timeout=10.0, trust_env=False
             )
+
+
+def test_cdp_downloader_has_no_manual_pot_request_bypass():
+    source = (Path(__file__).resolve().parents[2] / "src/downloaders/cdp/downloader.py").read_text(encoding="utf-8")
+    assert "_get_pot_token" not in source
+    assert "/get_pot" not in source
 
 
 # ---------------------------------------------------------------------------

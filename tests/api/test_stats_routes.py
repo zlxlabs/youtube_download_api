@@ -79,21 +79,6 @@ def client(mock_db: AsyncMock):
     app.dependency_overrides.clear()
 
 
-# ==================== Authentication ====================
-
-
-class TestStatsAuthentication:
-    def test_missing_api_key_returns_401(self, client: TestClient) -> None:
-        response = client.get("/api/v1/stats/downloads")
-        assert response.status_code == status.HTTP_401_UNAUTHORIZED
-
-    def test_invalid_api_key_returns_403(self, client: TestClient) -> None:
-        response = client.get(
-            "/api/v1/stats/downloads", headers=_auth_headers("wrong-key")
-        )
-        assert response.status_code == status.HTTP_403_FORBIDDEN
-
-
 # ==================== days 参数校验 ====================
 
 

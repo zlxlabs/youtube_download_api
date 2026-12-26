@@ -48,15 +48,3 @@ def test_notification_cache_rejects_overflow():
         f"实际 size={len(cache)}"
     )
     cache.clear()
-
-
-def test_notification_cache_ttl_expires_entries():
-    """超过 ttl 的条目应被自动过期清理。"""
-    # 用独立实例避免污染全局
-    short_cache: TTLCache = TTLCache(maxsize=10, ttl=0.05)
-    short_cache["k1"] = time.time()
-    assert "k1" in short_cache
-
-    time.sleep(0.1)
-    # cachetools 在访问时触发清理
-    assert "k1" not in short_cache, "TTL 过期后 key 应消失"

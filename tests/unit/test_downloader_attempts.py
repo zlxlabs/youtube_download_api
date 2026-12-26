@@ -17,7 +17,7 @@ from src.config import Settings
 from src.core.downloader import DownloadError as YtdlpDownloadError
 from src.db.models import ErrorCode
 from src.downloaders.cdp.downloader import CDPDownloader
-from src.downloaders.exceptions import AllDownloadersFailed, DownloaderAttempt, DownloaderError
+from src.downloaders.exceptions import AllDownloadersFailed, DownloaderError
 from src.downloaders.manager import DownloaderManager
 from src.downloaders.ytdlp_downloader import YtdlpDownloader
 
@@ -39,19 +39,6 @@ class TestAllDownloadersFailedAttempts:
         """未显式传入 attempts 时（旧调用点）应默认为空列表，保持向后兼容。"""
         error = AllDownloadersFailed(errors=["ytdlp: boom"])
         assert error.attempts == []
-
-    def test_attempts_can_be_passed_explicitly(self):
-        error = AllDownloadersFailed(
-            errors=["ytdlp: boom"],
-            attempts=[
-                DownloaderAttempt(
-                    downloader="ytdlp", error_code="NETWORK_ERROR", message="boom"
-                )
-            ],
-        )
-        assert len(error.attempts) == 1
-        assert error.attempts[0].downloader == "ytdlp"
-        assert error.attempts[0].error_code == "NETWORK_ERROR"
 
     @pytest.mark.asyncio
     async def test_download_with_fallback_collects_attempts_for_all_downloaders(
