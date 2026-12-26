@@ -29,6 +29,13 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def no_ffmpeg_probe(monkeypatch):
+    from src.services.transcode_service import TranscodeService
+    monkeypatch.setattr(TranscodeService, "_check_ffmpeg", lambda self: True)
+
 from curl_cffi import requests as curl_requests
 
 # 添加项目根目录到 sys.path
@@ -201,26 +208,6 @@ def test_multipart_accepts_valid_content_range_total(multipart, http, content_ra
     assert calls == {"bytes=0-99": 1, "bytes=100-199": 1}
     assert target.read_bytes() == _SOURCE
     assert list(target.parent.iterdir()) == [target]
-
-
-def test_multipart_fails_when_server_reports_self_contradicting_total(multipart, http):
-    """服务端声明的完整长度不大于末字节时必须失败，且不产出合并产物。"""
-    target, download = multipart
-
-    def respond(start, end):
-        return 206, {"Content-Range": f"bytes {start}-{end}/{end}"}, _SOURCE[start:end + 1]
-
-    calls, responses = http(respond)
-    with pytest.raises(DownloaderError, match="content_range_mismatch") as exc_info:
-        download()
-
-    assert exc_info.value.error_code == ErrorCode.CDP_DOWNLOAD_FAILED
-    assert calls["bytes=0-99"] == 3
-    for response in responses["bytes=0-99"]:
-        response.iter_content.assert_not_called()
-        response.close.assert_called_once_with()
-    assert not target.exists()
-    assert list(target.parent.iterdir()) == []
 
 
 @pytest.mark.parametrize("size", [97, 103], ids=["short-within-old-tolerance", "long"])

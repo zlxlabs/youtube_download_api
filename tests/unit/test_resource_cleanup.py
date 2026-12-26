@@ -12,6 +12,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def no_ffmpeg_probe(monkeypatch):
+    from src.services.transcode_service import TranscodeService
+    monkeypatch.setattr(TranscodeService, "_check_ffmpeg", lambda self: True)
+
+
+
 class TestDownloaderManagerClose:
     """Fix 6 & 8: DownloaderManager.close() with exception isolation."""
 

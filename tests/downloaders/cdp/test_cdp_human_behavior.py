@@ -7,7 +7,7 @@ CDP 人类行为模拟单元测试。
 import asyncio
 import pytest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from src.config import Settings
 from src.downloaders.cdp.human_behavior import HumanBehaviorSimulator
@@ -113,24 +113,25 @@ class TestSleepWithPageCheck:
     """测试分段睡眠功能。"""
 
     @pytest.mark.asyncio
-    async def test_sleep_full_duration(self, simulator):
+    async def test_sleep_full_duration(self, simulator, monkeypatch):
         """测试完整睡眠（Page 未关闭）。"""
         # 模拟 Page
         page = MagicMock()
         # is_closed 是同步方法
         page.is_closed = MagicMock(return_value=False)
 
-        # 睡眠 1 秒（检查间隔 0.5 秒）
-        import time
-        start = time.time()
+        sleep = AsyncMock()
+        sequence = MagicMock()
+        sequence.attach_mock(page.is_closed, "closed")
+        sequence.attach_mock(sleep, "sleep")
+        monkeypatch.setattr(asyncio, "sleep", sleep)
         await simulator._sleep_with_page_check(page, 1.0, "test_video", check_interval=0.5)
-        elapsed = time.time() - start
-
-        # 验证：耗时约 1 秒（±0.2秒误差）
-        assert 0.8 <= elapsed <= 1.2
+        assert sequence.mock_calls == [call.closed(), call.sleep(0.5), call.closed(), call.sleep(0.5)]
+        assert sleep.await_args_list == [((0.5,),), ((0.5,),)]
+        assert page.is_closed.call_count == 2
 
     @pytest.mark.asyncio
-    async def test_sleep_early_exit(self, simulator):
+    async def test_sleep_early_exit(self, simulator, monkeypatch):
         """测试提前退出（Page 被关闭）。"""
         # 模拟 Page（0.5 秒后关闭）
         page = MagicMock()
@@ -144,21 +145,22 @@ class TestSleepWithPageCheck:
         # is_closed 是同步方法
         page.is_closed = MagicMock(side_effect=is_closed_side_effect)
 
-        # 睡眠 5 秒（检查间隔 0.3 秒）
-        import time
-        start = time.time()
+        sleep = AsyncMock()
+        sequence = MagicMock()
+        sequence.attach_mock(page.is_closed, "closed")
+        sequence.attach_mock(sleep, "sleep")
+        monkeypatch.setattr(asyncio, "sleep", sleep)
         await simulator._sleep_with_page_check(page, 5.0, "test_video", check_interval=0.3)
-        elapsed = time.time() - start
-
-        # 验证：提前退出（< 1 秒）
-        assert elapsed < 1.0
+        assert sequence.mock_calls == [call.closed(), call.sleep(0.3), call.closed(), call.sleep(0.3), call.closed()]
+        assert sleep.await_args_list == [((0.3,),), ((0.3,),)]
+        assert page.is_closed.call_count == 3
 
 
 class TestSimulateScroll:
     """测试滚动模拟功能。"""
 
     @pytest.mark.asyncio
-    async def test_scroll_success(self, simulator):
+    async def test_scroll_success(self, simulator, monkeypatch):
         """测试滚动成功（强制轻度滚动）。"""
         # 模拟 Page
         page = AsyncMock()
@@ -166,10 +168,15 @@ class TestSimulateScroll:
         page.is_closed = MagicMock(return_value=False)
         page.evaluate = AsyncMock()
 
-        # Mock random.random() 返回 0.5，确保触发轻度滚动（0.4 < 0.5 < 0.75）
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, 'sleep', sleep)
+        monkeypatch.setattr('random.randint', lambda a, b: a)
+        monkeypatch.setattr('random.uniform', lambda a, b: a)
         with patch('random.random', return_value=0.5):
-            # 调用滚动
             await simulator._simulate_scroll(page)
+        sleep.assert_awaited_once_with(1.0)
+        assert page.is_closed.call_count == 2
+        assert page.evaluate.await_count == 1
 
         # 验证：调用了 evaluate（轻度滚动会调用 1-2 次）
         assert page.evaluate.call_count >= 1
@@ -224,7 +231,7 @@ class TestSimulatePauseResume:
     """测试暂停/恢复模拟功能。"""
 
     @pytest.mark.asyncio
-    async def test_pause_resume_success(self, simulator):
+    async def test_pause_resume_success(self, simulator, monkeypatch):
         """测试暂停/恢复成功。"""
         # 模拟 Page
         page = AsyncMock()
@@ -232,14 +239,19 @@ class TestSimulatePauseResume:
         page.is_closed = MagicMock(return_value=False)
         page.evaluate = AsyncMock()
 
-        # 调用暂停/恢复（总时长 1 秒）
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, 'sleep', sleep)
+        monkeypatch.setattr('random.uniform', lambda a, b: a)
         await simulator._simulate_pause_resume(page, 1.0)
+        assert sleep.await_args_list == [((0.5,),), ((2,),), ((0.5,),)]
+        assert page.is_closed.call_count == 6
+        assert page.evaluate.await_count == 2
 
         # 验证：调用了 evaluate（至少 2 次：pause + resume）
         assert page.evaluate.call_count >= 2
 
     @pytest.mark.asyncio
-    async def test_pause_resume_page_closed_early(self, simulator):
+    async def test_pause_resume_page_closed_early(self, simulator, monkeypatch):
         """测试 Page 提前关闭时退出。"""
         # 模拟 Page（第 2 次检查时关闭）
         page = MagicMock()
@@ -253,8 +265,11 @@ class TestSimulatePauseResume:
         # is_closed 是同步方法
         page.is_closed = MagicMock(side_effect=is_closed_side_effect)
 
-        # 调用暂停/恢复（应该提前退出）
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, 'sleep', sleep)
         await simulator._simulate_pause_resume(page, 5.0)
+        sleep.assert_not_awaited()
+        assert page.is_closed.call_count == 3
 
         # 验证：无异常
 
@@ -352,7 +367,7 @@ class TestBackgroundHumanBehavior:
         assert elapsed < 0.5
 
     @pytest.mark.asyncio
-    async def test_background_behavior_page_closed_during_execution(self, simulator, tmp_path):
+    async def test_background_behavior_page_closed_during_execution(self, simulator, tmp_path, monkeypatch):
         """测试执行期间 Page 被关闭。"""
         # 模拟 Page（2 秒后关闭）
         page = AsyncMock()
@@ -376,16 +391,16 @@ class TestBackgroundHumanBehavior:
         cookie_file.parent.mkdir(parents=True, exist_ok=True)
         cookie_file.write_text("test cookies", encoding="utf-8")
 
-        # 调用后台任务（应该检测到关闭并退出）
-        import time
-        start = time.time()
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, 'sleep', sleep)
+        monkeypatch.setattr('random.uniform', lambda a, b: a)
+        monkeypatch.setattr('random.random', lambda: 0.3)
         await simulator.background_human_behavior(
             page, "https://www.youtube.com/watch?v=test", "test_video", "task_123"
         )
-        elapsed = time.time() - start
-
-        # 验证：提前退出（< 10 秒，正常完整流程需要 15-30 秒）
-        assert elapsed < 10.0
+        assert sleep.await_args_list == [((1,),)]
+        assert page.is_closed.call_count == 6
+        page.evaluate.assert_not_awaited()
 
         # 验证：cookie 文件被清理
         assert not cookie_file.exists()
