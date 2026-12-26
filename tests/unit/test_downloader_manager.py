@@ -22,7 +22,7 @@ live 状态已知时立即停止（成本守护，默认 ytdlp 优先配置必�
 """
 
 from typing import Optional
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -156,7 +156,43 @@ def _make_downloader(name: str, fetch_metadata_mock: AsyncMock) -> MagicMock:
     downloader = MagicMock()
     downloader.name = name
     downloader.fetch_metadata = fetch_metadata_mock
+    downloader.should_retry.return_value = False
     return downloader
+
+
+@pytest.mark.asyncio
+async def test_metadata_retry_backoff(manager, monkeypatch):
+    error = DownloaderError("network", error_code=ErrorCode.NETWORK_ERROR, downloader="test")
+    downloader = _make_downloader("test", AsyncMock(side_effect=error))
+    downloader.should_retry.return_value = True
+    sleep = AsyncMock()
+    monkeypatch.setattr("src.downloaders.manager.asyncio.sleep", sleep)
+
+    result, final_error = await manager._fetch_metadata_with_retry(
+        downloader, "url", "id", [], set()
+    )
+
+    assert result is None
+    assert final_error is error
+    assert downloader.fetch_metadata.await_count == 3
+    assert sleep.await_args_list == [call(1), call(2)]
+
+
+@pytest.mark.asyncio
+async def test_download_retry_backoff(manager, monkeypatch, tmp_path):
+    error = DownloaderError("network", error_code=ErrorCode.NETWORK_ERROR, downloader="test")
+    downloader = _make_downloader("test", AsyncMock())
+    downloader.download_resources = AsyncMock(side_effect=error)
+    downloader.should_retry.return_value = True
+    sleep = AsyncMock()
+    monkeypatch.setattr("src.downloaders.manager.asyncio.sleep", sleep)
+
+    with pytest.raises(DownloaderError) as caught:
+        await manager._download_with_downloader(downloader, "url", "id", tmp_path, True, False)
+
+    assert caught.value is error
+    assert downloader.download_resources.await_count == 3
+    assert sleep.await_args_list == [call(1), call(2)]
 
 
 # 样例元数据：TikHub 成功但拿不到直播状态（其 API 无该字段，恒为 None）

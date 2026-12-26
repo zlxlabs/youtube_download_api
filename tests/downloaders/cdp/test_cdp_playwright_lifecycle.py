@@ -10,6 +10,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def no_ffmpeg_probe(monkeypatch):
+    from src.services.transcode_service import TranscodeService
+    monkeypatch.setattr(TranscodeService, "_check_ffmpeg", lambda self: True)
+
+
 from src.config import Settings
 from src.downloaders.cdp.downloader import CDPDownloader
 
