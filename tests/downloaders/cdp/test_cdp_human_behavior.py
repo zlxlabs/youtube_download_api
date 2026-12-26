@@ -113,24 +113,21 @@ class TestSleepWithPageCheck:
     """测试分段睡眠功能。"""
 
     @pytest.mark.asyncio
-    async def test_sleep_full_duration(self, simulator):
+    async def test_sleep_full_duration(self, simulator, monkeypatch):
         """测试完整睡眠（Page 未关闭）。"""
         # 模拟 Page
         page = MagicMock()
         # is_closed 是同步方法
         page.is_closed = MagicMock(return_value=False)
 
-        # 睡眠 1 秒（检查间隔 0.5 秒）
-        import time
-        start = time.time()
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, "sleep", sleep)
         await simulator._sleep_with_page_check(page, 1.0, "test_video", check_interval=0.5)
-        elapsed = time.time() - start
-
-        # 验证：耗时约 1 秒（±0.2秒误差）
-        assert 0.8 <= elapsed <= 1.2
+        assert sleep.await_args_list == [((0.5,),), ((0.5,),)]
+        assert page.is_closed.call_count == 2
 
     @pytest.mark.asyncio
-    async def test_sleep_early_exit(self, simulator):
+    async def test_sleep_early_exit(self, simulator, monkeypatch):
         """测试提前退出（Page 被关闭）。"""
         # 模拟 Page（0.5 秒后关闭）
         page = MagicMock()
@@ -144,14 +141,11 @@ class TestSleepWithPageCheck:
         # is_closed 是同步方法
         page.is_closed = MagicMock(side_effect=is_closed_side_effect)
 
-        # 睡眠 5 秒（检查间隔 0.3 秒）
-        import time
-        start = time.time()
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, "sleep", sleep)
         await simulator._sleep_with_page_check(page, 5.0, "test_video", check_interval=0.3)
-        elapsed = time.time() - start
-
-        # 验证：提前退出（< 1 秒）
-        assert elapsed < 1.0
+        assert sleep.await_args_list == [((0.3,),), ((0.3,),)]
+        assert page.is_closed.call_count == 3
 
 
 class TestSimulateScroll:
