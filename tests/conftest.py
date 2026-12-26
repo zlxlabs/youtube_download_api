@@ -13,7 +13,6 @@ import asyncio
 import tempfile
 from pathlib import Path
 from typing import AsyncGenerator, Generator
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -21,8 +20,21 @@ from fastapi.testclient import TestClient
 
 from src.config import Settings
 from src.db.database import Database
-from src.db.models import Task, TaskStatus, VideoInfo
+from src.db.models import Task, TaskStatus
 from src.services.file_service import FileService
+
+
+@pytest.fixture(autouse=True)
+def fast_sqlite(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avoid durability syncs on disposable test databases, without changing storage."""
+    original = Database._create_tables
+
+    async def create_tables(db: Database) -> None:
+        assert db._connection is not None
+        await db._connection.execute("PRAGMA synchronous=OFF")
+        await original(db)
+
+    monkeypatch.setattr(Database, "_create_tables", create_tables)
 
 
 @pytest.fixture(scope="session")
@@ -75,60 +87,6 @@ async def file_service(
 
 
 @pytest.fixture
-def mock_downloader_manager() -> AsyncMock:
-    """Mock DownloaderManager (current interface used by DownloadWorker)."""
-    from src.downloaders.models import DownloaderResult, VideoMetadata
-
-    manager = AsyncMock()
-    manager.download_with_fallback = AsyncMock(return_value=DownloaderResult(
-        success=True,
-        downloader="cdp",
-        video_metadata=VideoMetadata(
-            video_id="test123",
-            title="Test Video",
-            author="Test Author",
-            duration=60,
-            channel_id="UC123456",
-        ),
-        audio_path=Path("/tmp/test.m4a"),
-        transcript_path=Path("/tmp/test.en.srt"),
-        has_transcript=True,
-    ))
-    return manager
-
-
-@pytest.fixture
-def mock_downloader_manager_no_transcript() -> AsyncMock:
-    """Mock DownloaderManager for videos without transcript."""
-    from src.downloaders.models import DownloaderResult, VideoMetadata
-
-    manager = AsyncMock()
-    manager.download_with_fallback = AsyncMock(return_value=DownloaderResult(
-        success=True,
-        downloader="cdp",
-        video_metadata=VideoMetadata(
-            video_id="test123",
-            title="Test Video No Subs",
-            author="Test Author",
-            duration=60,
-            channel_id="UC123456",
-        ),
-        audio_path=Path("/tmp/test.m4a"),
-        transcript_path=None,
-        has_transcript=False,
-    ))
-    return manager
-
-
-@pytest.fixture
-def mock_notifier() -> MagicMock:
-    """Mock WeCom notifier."""
-    notifier = MagicMock()
-    notifier.send_markdown.return_value = MagicMock(is_success=lambda: True)
-    return notifier
-
-
-@pytest.fixture
 def sample_task() -> Task:
     """Create sample task for testing."""
     return Task(
@@ -136,19 +94,4 @@ def sample_task() -> Task:
         video_id="dQw4w9WgXcQ",
         video_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
         status=TaskStatus.PENDING,
-    )
-
-
-@pytest.fixture
-def sample_video_info() -> VideoInfo:
-    """Create sample video info for testing."""
-    return VideoInfo(
-        title="Rick Astley - Never Gonna Give You Up",
-        author="Rick Astley",
-        channel_id="UCuAXFkgsw1L7xaCfnd5JJOw",
-        duration=213,
-        description="The official video for Never Gonna Give You Up",
-        upload_date="20091025",
-        view_count=1500000000,
-        thumbnail="https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
     )

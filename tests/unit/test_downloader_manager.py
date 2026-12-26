@@ -156,6 +156,7 @@ def _make_downloader(name: str, fetch_metadata_mock: AsyncMock) -> MagicMock:
     downloader = MagicMock()
     downloader.name = name
     downloader.fetch_metadata = fetch_metadata_mock
+    downloader.should_retry.return_value = False
     return downloader
 
 
