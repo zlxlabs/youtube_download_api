@@ -26,6 +26,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def no_ffmpeg_probe(monkeypatch):
+    from src.services.transcode_service import TranscodeService
+    monkeypatch.setattr(TranscodeService, "_check_ffmpeg", lambda self: True)
+    monkeypatch.setattr("src.downloaders.cdp.audio_downloader.random.uniform", lambda a, b: 0)
+
+
 from src.downloaders.cdp.audio_downloader import AudioDownloader
 
 

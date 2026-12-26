@@ -29,6 +29,13 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def no_ffmpeg_probe(monkeypatch):
+    from src.services.transcode_service import TranscodeService
+    monkeypatch.setattr(TranscodeService, "_check_ffmpeg", lambda self: True)
+
 from curl_cffi import requests as curl_requests
 
 # 添加项目根目录到 sys.path

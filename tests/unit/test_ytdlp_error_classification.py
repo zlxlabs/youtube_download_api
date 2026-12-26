@@ -97,6 +97,12 @@ async def test_ytdlp_download_error_classification(
     settings, tmp_path, monkeypatch, message, code, retryable, stop_fallback, http_status,
     unclassified,
 ):
+    original_init = yt_dlp.YoutubeDL.__init__
+
+    def init_without_extractors(self, params=None, auto_init=True):
+        original_init(self, params, auto_init=False)
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "__init__", init_without_extractors)
     monkeypatch.setattr(
         yt_dlp.YoutubeDL, "extract_info", Mock(side_effect=yt_dlp.utils.DownloadError(message))
     )
