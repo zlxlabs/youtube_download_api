@@ -103,7 +103,7 @@ async def manual_upload(
 
     try:
         manual_metadata: Optional[dict[str, object]] = None
-        if any([title, author, duration, channel_id, description]):
+        if any([title, author, channel_id, description]) or duration is not None:
             manual_metadata = {}
             if title:
                 manual_metadata["title"] = title

@@ -473,6 +473,12 @@ class Database:
 
     # ==================== Video Resource Operations ====================
 
+    MANUAL_METADATA_FIELDS = frozenset({
+        "title", "author", "channel_id", "duration", "description", "upload_date",
+        "view_count", "thumbnail",
+    })
+    MANUAL_FIELDS_KEY = "_manual_fields"
+
     async def get_video_resource(self, video_id: str) -> Optional[VideoResource]:
         """
         Get video resource by video ID.
@@ -522,33 +528,51 @@ class Database:
         video_id: str,
         video_info: Optional[VideoInfo] = None,
         has_native_transcript: Optional[bool] = None,
+        *,
+        manual_fields: Iterable[str] | None = None,
     ) -> None:
-        """
-        Update video resource information.
+        """Update metadata, preserving supplied fields once manual audio is published.
 
-        Args:
-            video_id: YouTube video ID.
-            video_info: Video metadata to update.
-            has_native_transcript: Whether video has native subtitles.
+        ``None`` means an automatic refresh; an empty iterable marks a manual
+        publication with no user-supplied fields (not a legacy manual upload).
         """
-        now = datetime.now(timezone.utc)
         updates = ["updated_at = ?"]
-        params: list[Any] = [now]
-
-        if video_info is not None:
-            updates.append("video_info = ?")
-            params.append(json.dumps(video_info.to_dict()))
-
+        params: list[Any] = [datetime.now(timezone.utc)]
         if has_native_transcript is not None:
             updates.append("has_native_transcript = ?")
-            params.append(1 if has_native_transcript else 0)
-
-        params.append(video_id)
+            params.append(int(has_native_transcript))
 
         async with self.transaction():
+            if video_info is not None:
+                data = video_info.to_dict()
+                if manual_fields is not None:
+                    data[self.MANUAL_FIELDS_KEY] = sorted(self.MANUAL_METADATA_FIELDS.intersection(manual_fields))
+                else:
+                    row = await self._fetchone(
+                        """
+                        SELECT vr.video_info FROM video_resources vr
+                        WHERE vr.video_id = ? AND EXISTS (
+                            SELECT 1 FROM files WHERE video_id = vr.video_id
+                            AND file_type = 'audio' AND upload_source = 'manual'
+                        )
+                        """,
+                        (video_id,),
+                    )
+                    if row is not None:
+                        previous = json.loads(row["video_info"]) if row["video_info"] else {}
+                        # Legacy manual uploads didn't record provenance for title/author.
+                        fields = previous.get(self.MANUAL_FIELDS_KEY, ("title", "author"))
+                        protected = sorted(
+                            field for field in self.MANUAL_METADATA_FIELDS.intersection(fields)
+                            if previous.get(field) not in (None, "")
+                        )
+                        data.update((field, previous[field]) for field in protected)
+                        data[self.MANUAL_FIELDS_KEY] = protected
+                updates.append("video_info = ?")
+                params.append(json.dumps(data))
             await self.execute(
                 f"UPDATE video_resources SET {', '.join(updates)} WHERE video_id = ?",
-                tuple(params),
+                (*params, video_id),
             )
         logger.debug(f"Video resource updated: {video_id}")
 
@@ -646,6 +670,7 @@ class Database:
             video_info_dict = None
             if row["video_info"]:
                 video_info_dict = json.loads(row["video_info"])
+                video_info_dict.pop(self.MANUAL_FIELDS_KEY, None)
 
             has_native = row["has_native_transcript"]
             has_native_transcript = None
@@ -934,7 +959,23 @@ class Database:
             file_id: File UUID.
         """
         async with self.transaction():
+            row = await self._fetchone(
+                "SELECT video_id FROM files WHERE id = ? AND file_type = 'audio' AND upload_source = 'manual'",
+                (file_id,),
+            )
             await self.execute("DELETE FROM files WHERE id = ?", (file_id,))
+            if row is not None:
+                await self.execute(
+                    """
+                    UPDATE video_resources SET video_info = json_remove(video_info, ?), updated_at = ?
+                    WHERE video_id = ? AND json_type(video_info, ?) IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM files WHERE video_id = video_resources.video_id
+                        AND file_type = 'audio' AND upload_source = 'manual'
+                    )
+                    """,
+                    (f"$.{self.MANUAL_FIELDS_KEY}", datetime.now(timezone.utc), row["video_id"],
+                     f"$.{self.MANUAL_FIELDS_KEY}"),
+                )
         logger.debug(f"File record deleted: {file_id}")
 
     # ==================== Task Operations ====================
