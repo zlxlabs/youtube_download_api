@@ -8,7 +8,8 @@ returns them without creating a new download task.
 
 import asyncio
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from heapq import heapify
 from itertools import count
@@ -124,6 +125,18 @@ class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
     def __init__(self) -> None:
         super().__init__()
         self.in_flight: dict[str, QueueEntry] = {}
+        self._held_restores: dict[str, QueueEntry | None] = {}
+
+    @contextmanager
+    def hold_restores(self, task_id: str) -> Iterator[None]:
+        """Do not return a scanned entry while DELETE awaits its commit result."""
+        self._held_restores[task_id] = None
+        try:
+            yield
+        finally:
+            entry = self._held_restores.pop(task_id)
+            if entry is not None:
+                self.put_nowait(entry)
 
     def position(self, task_id: str) -> int | None:
         snapshot = [*self._queue, *self.in_flight.values()]
@@ -131,6 +144,8 @@ class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
         return None if entry is None else 1 + sum(item < entry for item in snapshot)
 
     def discard(self, task_id: str) -> None:
+        if task_id in self._held_restores:
+            self._held_restores[task_id] = None
         self.in_flight.pop(task_id, None)
         remaining = [entry for entry in self._queue if entry[2] != task_id]
         removed = len(self._queue) - len(remaining)
@@ -143,9 +158,13 @@ class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
     def restore(self, entries: Iterable[QueueEntry]) -> None:
         """Restore scan entries without yielding, except those discarded by DELETE."""
         for entry in entries:
-            if self.in_flight.get(entry[2]) == entry:
-                del self.in_flight[entry[2]]
-                self.put_nowait(entry)
+            task_id = entry[2]
+            if self.in_flight.get(task_id) == entry:
+                del self.in_flight[task_id]
+                if task_id in self._held_restores:
+                    self._held_restores[task_id] = entry
+                else:
+                    self.put_nowait(entry)
 
 
 class TaskService:
@@ -681,22 +700,27 @@ class TaskService:
         Raises:
             ValueError: If task cannot be cancelled.
         """
+        queue = self._task_queue
         async with self._queue_updates:
-            try:
-                cancelled = await self.db.transition_pending_task(task_id, TaskStatus.CANCELLED)
-            except asyncio.CancelledError:
-                # SQLite may have committed before cancellation interrupted acknowledgement.
+            with queue.hold_restores(task_id):
+                try:
+                    cancelled = await self.db.transition_pending_task(task_id, TaskStatus.CANCELLED)
+                except asyncio.CancelledError:
+                    # SQLite may have committed before cancellation interrupted acknowledgement.
+                    task = await self.db.get_task(task_id)
+                    if task is None or task.status == TaskStatus.CANCELLED:
+                        queue.discard(task_id)
+                    raise
+                if cancelled:
+                    queue.discard(task_id)
                 task = await self.db.get_task(task_id)
-                if task is not None and task.status == TaskStatus.CANCELLED:
-                    self._task_queue.discard(task_id)
-                raise
-            if cancelled:
-                self._task_queue.discard(task_id)
-            task = await self.db.get_task(task_id)
-            if task is None:
-                return None
-            if not cancelled:
-                raise ValueError(f"Cannot cancel task with status: {task.status.value}")
+                if task is None:
+                    queue.discard(task_id)
+                    return None
+                if not cancelled:
+                    if task.status == TaskStatus.CANCELLED:
+                        queue.discard(task_id)
+                    raise ValueError(f"Cannot cancel task with status: {task.status.value}")
         logger.info(f"Task cancelled: {task_id}")
         response = await self._build_task_response(task)
         response.message = "Task cancelled successfully"

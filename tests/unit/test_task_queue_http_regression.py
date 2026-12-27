@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import aiosqlite
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -303,3 +304,74 @@ async def test_delete_while_scan_holds_deferred_entries(stack, monkeypatch):
     assert dispatch.result() == (None, None)
     assert tasks.task_queue.get_nowait()[2] == second.task_id
     assert tasks.task_queue.empty()
+
+
+@pytest.mark.parametrize("committed", [True, False])
+async def test_scan_restore_waits_for_delete_outcome(stack, monkeypatch, committed):
+    client, tasks, worker, _ = stack
+    created = await tasks.create_task(CreateTaskRequest(**request(1)))
+    scanning, awaiting_ack, acknowledge = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    transition = tasks.db.transition_pending_task
+
+    async def scan(*args, **kwargs):
+        scanning.set()
+        await asyncio.Future()
+
+    async def cancel_with_held_ack(task_id, status):
+        assert status == TaskStatus.CANCELLED
+        if committed:
+            assert await transition(task_id, status)
+            awaiting_ack.set()
+            await acknowledge.wait()
+            return True
+        async with tasks.db.transaction():
+            assert await transition(task_id, status)
+            awaiting_ack.set()
+            await acknowledge.wait()
+            raise aiosqlite.OperationalError("cancel transaction failed")
+
+    monkeypatch.setattr(worker, "_check_ip_ban_and_decide", scan)
+    monkeypatch.setattr(tasks.db, "transition_pending_task", cancel_with_held_ack)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        dispatch = group.create_task(worker._get_executable_task())
+        await scanning.wait()
+        deletion = group.create_task(client.delete(f"/api/v1/tasks/{created.task_id}"))
+        await awaiting_ack.wait()
+        dispatch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await dispatch
+        # Even after a SQLite commit but before acknowledgement, the cancelled
+        # entry may never reappear. On rollback the same FIFO entry must survive.
+        assert tasks.task_queue.empty()
+        acknowledge.set()
+    assert deletion.result().status_code == (200 if committed else 503)
+    saved = await tasks.db.get_task(created.task_id)
+    if committed:
+        assert saved.status == TaskStatus.CANCELLED and tasks.task_queue.empty()
+    else:
+        assert saved.status == TaskStatus.PENDING
+        assert tasks.task_queue.get_nowait()[2] == created.task_id
+
+
+async def test_shutdown_does_not_swallow_worker_cancellation(stack, monkeypatch):
+    _, tasks, worker, _ = stack
+    created = await tasks.create_task(CreateTaskRequest(**request(1)))
+    executing = asyncio.Event()
+
+    async def download(_task):
+        executing.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(worker, "_execute_task", download)
+    worker._running = True
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        run = group.create_task(worker._process_next_task())
+        await executing.wait()
+        assert (await tasks.db.get_task(created.task_id)).status == TaskStatus.DOWNLOADING
+        await worker.stop()
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    saved = await tasks.db.get_task(created.task_id)
+    assert (saved.status, saved.started_at) == (TaskStatus.PENDING, None)
+    assert tasks.task_queue.empty()  # Restored by startup, not while shutting down.

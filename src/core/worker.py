@@ -512,13 +512,20 @@ class DownloadWorker:
                     if decision and decision.action == "delay":
                         continue
 
-                    # Record the claim key before COMMIT can be interrupted. A cancelled
-                    # row cannot win this update or spend the probe's cooldown window.
-                    claim_at = datetime.now(timezone.utc)
-                    if not await self.db.transition_pending_task(task.id, TaskStatus.DOWNLOADING, started_at=claim_at):
-                        claim_at = None
+                    # A cancelled row cannot win the update or spend a probe window.
+                    started_at = datetime.now(timezone.utc)
+                    try:
+                        claimed = await self.db.transition_pending_task(
+                            task.id, TaskStatus.DOWNLOADING, started_at=started_at,
+                        )
+                    except asyncio.CancelledError:
+                        # COMMIT may have finished even if its acknowledgement was lost.
+                        await self.db.release_task_claim(task.id, started_at)
+                        raise
+                    if not claimed:
                         queue.in_flight.pop(task.id, None)
                         continue
+                    claim_at = started_at
 
                     self.downloader_manager.reset_cancel_all()
                     decision = await self._check_ip_ban_and_decide(task)
@@ -530,8 +537,9 @@ class DownloadWorker:
                     handed_off = True
                     return task, decision
                 finally:
-                    if not handed_off and queue.in_flight.get(task.id) == entry:
-                        deferred.append(entry)
+                    if not handed_off:
+                        if queue.in_flight.get(task.id) == entry:
+                            deferred.append(entry)
                         if claim_at is not None:
                             await self.db.release_task_claim(task.id, claim_at)
         finally:
@@ -665,6 +673,12 @@ class DownloadWorker:
             # Send notifications (non-critical, failure won't affect task status)
             await self._send_notifications_safe(task, result)
 
+        except asyncio.CancelledError:
+            self._current_task = None
+            if task.started_at is not None:
+                await self.db.release_task_claim(task.id, task.started_at)
+            raise
+
         except DownloadCancelledError:
             if is_probe and not probe_analyzed:
                 await self.ip_ban_breaker.record_failed_attempt()
@@ -692,15 +706,11 @@ class DownloadWorker:
             await self._handle_download_error(task, downloader_error)
 
         finally:
-            # 如果已停止，不等待直接返回
-            if not self._running:
-                self._current_task = None
-                return
-
-            # 使用自适应间隔（基于刚完成的任务类型）
-            if self._current_task:
-                wait_time = self._get_adaptive_wait_time(self._current_task)
-                task_type = "transcript" if (not self._current_task.include_audio and self._current_task.include_transcript) else "audio/mixed"
+            # Never return from finally: shutdown must not swallow cancellation or an error.
+            current_task, self._current_task = self._current_task, None
+            if self._running and current_task:
+                wait_time = self._get_adaptive_wait_time(current_task)
+                task_type = "transcript" if not current_task.include_audio and current_task.include_transcript else "audio/mixed"
 
                 if self._interval_multiplier > 1.0:
                     logger.info(
@@ -710,10 +720,7 @@ class DownloadWorker:
                 else:
                     logger.debug(f"Waiting {wait_time:.1f}s before next task (task_type={task_type})")
 
-                self._current_task = None
                 await asyncio.sleep(wait_time)
-            else:
-                self._current_task = None
 
     async def _execute_task(self, task: Task) -> dict:
         """

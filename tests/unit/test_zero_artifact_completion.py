@@ -135,9 +135,9 @@ async def test_worker_rejects_audio_task_with_no_file_ids(test_settings, test_db
     task = Task(
         id="t", video_id="v", video_url="url", status=TaskStatus.PENDING,
         include_audio=True, include_transcript=True, priority=TaskPriority.NORMAL,
-        retry_count=1,
     )
     await test_db.create_task(task)
+    assert await test_db.increment_retry_count(task.id) == 1
     worker._running = True
     await worker.task_service.requeue_task(task.id)
     worker._check_ip_ban_and_decide = AsyncMock(return_value=None)
