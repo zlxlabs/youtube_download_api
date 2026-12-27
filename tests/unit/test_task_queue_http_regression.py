@@ -1,6 +1,7 @@
 """Queue order, claim/cancel arbitration and HTTP create semantics on real SQLite."""
 
 import asyncio
+from types import SimpleNamespace
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
@@ -13,7 +14,7 @@ from src.api.schemas import CreateTaskRequest
 from src.config import get_settings
 from src.core.ip_ban_models import IPBanLevel
 from src.core.worker import DownloadWorker
-from src.db.models import CallbackStatus, FileType, RETRY_QUEUE_PRIORITY, Task, TaskStatus
+from src.db.models import CallbackStatus, FileType, RETRY_QUEUE_PRIORITY, Task, TaskPriority, TaskStatus
 from src.services import task_service
 from src.services.callback_service import CallbackService
 from src.services.task_service import TaskService
@@ -72,20 +73,32 @@ async def test_http_queue_position_matches_priority_and_fifo(queue_app, monkeypa
 
     breaker = worker.ip_ban_breaker
     await breaker.trigger_audio_ban(reason="test")
-    assert await queue_fields("urgent") == (None, None)
-    assert await queue_fields("caption") == (2, None)
-    await breaker.trigger_full_ban(reason="test")
-    for task_id in ordered:
+    # Audio tasks may all compete for one probe, so none of them has a rank.
+    for task_id in ("urgent", "z-first", "a-second"):
         assert await queue_fields(task_id) == (None, None)
+    # The subtitle task ranks among tasks that can run; urgent audio ahead is not counted.
+    assert await queue_fields("caption") == (1, None)
+    await tasks.db.create_task(Task(
+        id="caption-2", video_id="video000006", video_url=request(6)["video_url"],
+        include_audio=False, include_transcript=True, priority=TaskPriority.URGENT,
+    ))
+    await tasks.requeue_task("caption-2", 0)
+    assert await queue_fields("caption") == (2, None)
+    assert await queue_fields("caption-2") == (1, None)
 
+    await breaker.trigger_full_ban(reason="test")
+    for task_id in (*ordered, "caption-2"):
+        assert await queue_fields(task_id) == (None, None)
+    # Even once the probe wait has elapsed, a full ban leaves no reliable rank.
     base_wait = tasks.settings.ip_ban_min_wait_before_retry
     await breaker.restore_state(
         level=IPBanLevel.FULLY_BANNED, last_attempt_at=None, failed_attempts=0,
         banned_at=datetime.now() - timedelta(seconds=1.5 * base_wait),
     )
-    assert await queue_fields("caption") == (2, None)
+    assert await queue_fields("caption") == (None, None)
     assert await queue_fields("urgent") == (None, None)
     assert breaker.last_attempt_at is None
+    ordered.insert(1, "caption-2")
     await breaker.reset_to_normal()
     assert [(await tasks.get_next_task()).id for _ in ordered] == ordered
 
@@ -256,3 +269,85 @@ async def test_dispatch_failure_releases_claim_and_restores_fifo(queue_app, monk
     receiver.assert_not_awaited()
     assert (await tasks.get_next_task()).id == first.task_id
     assert (await tasks.get_next_task()).id == second.task_id
+
+
+def scan_worker(queue_app):
+    _, tasks, callbacks, _ = queue_app
+    return DownloadWorker(tasks.db, tasks.settings, tasks, tasks.file_service, callbacks, Mock(),
+                          downloader_manager=Mock()), tasks
+
+
+@pytest.mark.parametrize("count", [1, 30])
+async def test_cancel_during_scan_keeps_every_popped_task(queue_app, monkeypatch, count):
+    worker, tasks = scan_worker(queue_app)
+    blocked = [await tasks.create_task(CreateTaskRequest(**request(i))) for i in range(1, count + 1)]
+    await worker.ip_ban_breaker.trigger_audio_ban(reason="test")
+    scan_done, restoring = asyncio.Event(), asyncio.Event()
+    decide, execute = worker._check_ip_ban_and_decide, tasks.db.execute
+    checked = 0
+
+    async def last_checked(*args, **kwargs):
+        nonlocal checked
+        result = await decide(*args, **kwargs)
+        checked += 1
+        if checked == count:
+            scan_done.set()
+        return result
+
+    async def gate_restore(sql, params=()):
+        if scan_done.is_set():
+            # Reached only if restoring the batch suspends on the database.
+            restoring.set()
+            await asyncio.Event().wait()
+        return await execute(sql, params)
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(worker, "_check_ip_ban_and_decide", last_checked)
+    monkeypatch.setattr(tasks.db, "execute", gate_restore)
+    # Swap only the worker module's handle so the test loop keeps the real sleep.
+    proxy = SimpleNamespace(**{name: getattr(asyncio, name) for name in dir(asyncio) if not name.startswith("_")})
+    proxy.sleep = no_sleep
+    monkeypatch.setattr("src.core.worker.asyncio", proxy)
+    async with asyncio.timeout(5):
+        dispatch = asyncio.create_task(worker._get_executable_task())
+        await asyncio.wait([dispatch], timeout=0.5)
+        if not dispatch.done():
+            # Only a batch restore that suspends on the database can still be running.
+            restoring.set()
+            dispatch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await dispatch
+        assert await dispatch == (None, None)
+    assert not restoring.is_set()
+    monkeypatch.setattr(tasks.db, "execute", execute)
+
+    assert [(await tasks.get_next_task()).id for _ in blocked] == [task.task_id for task in blocked]
+    assert await tasks.get_next_task() is None
+
+
+async def test_cancel_while_reading_popped_task_does_not_lose_it(queue_app, monkeypatch):
+    _, tasks, callbacks, _ = queue_app
+    created = [await tasks.create_task(CreateTaskRequest(**request(i))) for i in range(3)]
+    reading = asyncio.Event()
+    get_task, first = tasks.db.get_task, created[0].task_id
+
+    async def slow_read(task_id):
+        if task_id == first:
+            reading.set()
+            await asyncio.Event().wait()
+        return await get_task(task_id)
+
+    monkeypatch.setattr(tasks.db, "get_task", slow_read)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        popper = group.create_task(tasks.get_next_task())
+        await reading.wait()
+        popper.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await popper
+    monkeypatch.setattr(tasks.db, "get_task", get_task)
+
+    # The popped entry went back before the cancellation propagated.
+    async with asyncio.timeout(5):
+        assert [(await tasks.get_next_task()).id for _ in created] == [task.task_id for task in created]

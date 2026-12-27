@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import sqlite3
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
@@ -177,3 +178,57 @@ async def test_inflight_automatic_metadata_cannot_overwrite_manual_publication(
         assert (stored.duration, stored.live_broadcast_content) == (32, "none")
     finally:
         await manager.close()
+
+
+async def test_only_typed_manual_fields_survive_later_automatic_refresh(
+    test_db, test_settings, file_service, monkeypatch
+):
+    await test_db.get_or_create_video_resource(VIDEO)
+    await test_db.update_video_resource(VIDEO, video_info=VideoInfo(title="Cached", duration=10))
+    monkeypatch.setattr(DownloaderManager, "_init_downloaders", lambda self: [])
+    manager = DownloaderManager(test_settings, test_db)
+    converter = Mock(
+        is_supported_format=Mock(return_value=True),
+        transcode_to_m4a=AsyncMock(side_effect=lambda *, input_file, output_dir, target_bitrate: (
+            _copy(input_file, output_dir)
+        )),
+    )
+    service = ManualUploadService(test_db, file_service, converter, manager, test_settings)
+    video_url = f"https://www.youtube.com/watch?v={VIDEO}"
+    # The user typed only a description; title and author come from the automatic fetch.
+    upload = UploadFile(io.BytesIO(b"audio"), filename="manual.mp4", size=5)
+    await service.handle_upload(video_url, upload, {"description": "Typed by user", "author": ""})
+
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert (stored["_manual_fields"], stored["description"]) == (["description"], "Typed by user")
+    assert stored["title"]  # fetched automatically at upload time
+
+    # A later automatic result refreshes everything except the typed field.
+    await test_db.update_video_resource(
+        VIDEO, video_info=VideoInfo(title="Network title", author="Channel", description="Network",
+                                    duration=32, live_broadcast_content="none")
+    )
+    video = await test_db.get_video_resource(VIDEO)
+    assert (video.video_info.title, video.video_info.author) == ("Network title", "Channel")
+    assert (video.video_info.description, video.video_info.duration) == ("Typed by user", 32)
+    assert (video.video_info.live_broadcast_content, video.video_info.thumbnail) == ("none", None)
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert stored["_manual_fields"] == ["description"]
+    # The internal key never leaks into the model or its serialized form.
+    assert "_manual_fields" not in video.video_info.to_dict()
+    assert "_manual_fields" not in VideoInfo.from_dict(stored).to_dict()
+    assert service._typed_fields(None) == [] and service._typed_fields({"title": ""}) == []
+    assert service._typed_fields({"view_count": 0, "author": "x"}) == ["author", "view_count"]
+    await manager.close()
+
+
+def _copy(input_file, output_dir):
+    output = output_dir / "converted.m4a"
+    output.write_bytes(input_file.read_bytes())
+    return output
+
+
+async def _raw_info(db, video_id):
+    cursor = await db.execute("SELECT video_info FROM video_resources WHERE video_id = ?", (video_id,))
+    row = await cursor.fetchone()
+    return {"video_info": row[0]}

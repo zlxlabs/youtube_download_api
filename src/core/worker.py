@@ -527,14 +527,14 @@ class DownloadWorker:
                     deferred_tasks.append(entry)
                     candidate, claim_at = None, None
             finally:
-                for priority, sequence, task_id in deferred_tasks:
-                    await self.task_service.requeue_task(task_id, priority, sequence)
+                self.task_service.requeue_many_nowait(deferred_tasks)
         except BaseException:
             if candidate is not None:
-                task, (priority, sequence, task_id) = candidate
+                task, entry = candidate
+                # Restore the heap entry first: nothing below can suspend before it.
+                self.task_service.requeue_many_nowait([entry])
                 if claim_at is not None:
                     await self.db.release_task_claim(task.id, claim_at)
-                await self.task_service.requeue_task(task_id, priority, sequence)
             raise
 
         if candidate is not None:

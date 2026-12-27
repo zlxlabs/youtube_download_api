@@ -39,6 +39,7 @@ def _make_worker() -> DownloadWorker:
     """Create a worker with mocked dependencies."""
     task_service = MagicMock()
     task_service.requeue_task = AsyncMock()
+    task_service.requeue_many_nowait = MagicMock()
 
     worker = DownloadWorker(
         db=AsyncMock(),
@@ -107,7 +108,7 @@ class TestGetExecutableTask:
         assert result_decision is None
 
         # Audio task should be re-queued
-        worker.task_service.requeue_task.assert_awaited_once_with(audio_task.id, 0, 0)
+        worker.task_service.requeue_many_nowait.assert_called_once_with([(0, 0, audio_task.id)])
 
     @pytest.mark.asyncio
     async def test_all_tasks_blocked_sleeps_and_returns_none(self):
@@ -139,7 +140,9 @@ class TestGetExecutableTask:
         # Should sleep for min(remaining, 60) = 60
         mock_sleep.assert_called_once_with(60)
         # Both tasks should be re-queued
-        assert worker.task_service.requeue_task.await_count == 2
+        worker.task_service.requeue_many_nowait.assert_called_once_with(
+            [(0, 0, audio_task1.id), (0, 1, audio_task2.id)]
+        )
 
     @pytest.mark.asyncio
     async def test_empty_queue_returns_none(self):

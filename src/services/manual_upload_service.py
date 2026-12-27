@@ -138,6 +138,7 @@ class ManualUploadService:
             result.upload_date = auto_metadata.upload_date
             result.view_count = auto_metadata.view_count
             result.thumbnail = auto_metadata.thumbnail
+            result.live_broadcast_content = auto_metadata.live_broadcast_content
 
         # 然后用手动提供的元数据覆盖
         if manual_metadata:
@@ -159,6 +160,19 @@ class ManualUploadService:
                 result.thumbnail = manual_metadata["thumbnail"]
 
         return result
+
+    @staticmethod
+    def _typed_fields(manual_metadata: Optional[dict]) -> list[str]:
+        """Names of the fields the user actually supplied with a non-empty value."""
+        if not manual_metadata:
+            return []
+        # Same emptiness rule as _merge_metadata: an empty text value overrides nothing.
+        return sorted(
+            field
+            for field in Database.MANUAL_METADATA_FIELDS
+            if (manual_metadata.get(field) is not None)
+            if (field in ("duration", "view_count") or manual_metadata[field])
+        )
 
     def _get_allowed_formats(self) -> set[str]:
         formats: set[str] = set()
@@ -291,8 +305,12 @@ class ManualUploadService:
                     video_resource = await self.db.get_or_create_video_resource(video_id)
                     auto_metadata = video_resource.video_info
                     merged_metadata = self._merge_metadata(auto_metadata, manual_metadata)
-                    if manual_metadata and self._has_metadata(merged_metadata):
-                        await self.db.update_video_resource(video_id, video_info=merged_metadata)
+                    if manual_metadata:
+                        await self.db.update_video_resource(
+                            video_id,
+                            video_info=merged_metadata,
+                            manual_fields=self._typed_fields(manual_metadata),
+                        )
                     # Publish the manual-audio marker in the same commit as the identity fields.
                     file_record = await self.file_service.create_file_record(
                         video_id=video_id,

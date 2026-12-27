@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from heapq import heapify
 from itertools import count
 from pathlib import Path
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Optional
 from uuid import uuid4
 
@@ -91,9 +92,15 @@ QueueEntry = tuple[int, int, str]
 class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
     _queue: list[QueueEntry]  # Heap initialized by asyncio.PriorityQueue.
 
-    def position(self, task_id: str) -> int | None:
+    async def position(self, task_id: str, runnable: Callable[[QueueEntry], Awaitable[bool]] | None = None) -> int | None:
+        """1-based rank; with ``runnable``, entries it rejects are not counted."""
         entry = next((item for item in self._queue if item[2] == task_id), None)
-        return None if entry is None else 1 + sum(item < entry for item in self._queue)
+        if entry is None:
+            return None
+        ahead = sorted(item for item in self._queue if item < entry)
+        if runnable is not None:
+            return 1 + sum([await runnable(item) for item in ahead])
+        return 1 + len(ahead)
 
     def discard(self, task_id: str) -> None:
         remaining = [entry for entry in self._queue if entry[2] != task_id]
@@ -103,6 +110,11 @@ class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
             heapify(self._queue)
             for _ in range(removed):
                 self.task_done()
+
+    def requeue_many_nowait(self, entries: Iterable[QueueEntry]) -> None:
+        """Put a whole batch back without suspending, so no entry can be lost halfway."""
+        for entry in entries:
+            self.put_nowait(entry)
 
 
 class TaskService:
@@ -686,6 +698,10 @@ class TaskService:
             if task and task.status == TaskStatus.PENDING:
                 self._enqueue(task_id, priority, sequence)
 
+    def requeue_many_nowait(self, entries: Iterable[QueueEntry]) -> None:
+        # A row cancelled while out of the heap is skipped when popped.
+        self._task_queue.requeue_many_nowait(entries)
+
     async def get_next_task(self) -> Optional[Task]:
         item = await self.dequeue_task()
         return item[0] if item else None
@@ -702,7 +718,12 @@ class TaskService:
             except (TimeoutError, asyncio.QueueEmpty):
                 return None
             self._task_queue.task_done()
-            task = await self.db.get_task(entry[2])
+            try:
+                task = await self.db.get_task(entry[2])
+            except BaseException:
+                # The entry already left the heap; put it back before propagating.
+                self._task_queue.requeue_many_nowait([entry])
+                raise
             if task and task.status == TaskStatus.PENDING:
                 return task, entry
 
@@ -783,14 +804,22 @@ class TaskService:
         # Add queue position for pending tasks
         if task.status == TaskStatus.PENDING:
             breaker = self.ip_ban_breaker
-            if breaker is not None:
-                min_wait = breaker.get_probe_min_wait(include_audio=task.include_audio)
-                task_type = "audio" if task.include_audio else "transcript_only"
-                if min_wait is not None and not breaker.should_allow_attempt(task_type, min_wait)[0]:
+            if breaker is not None and breaker.get_current_level() != IPBanLevel.NORMAL:
+                # A banned task has no real rank: audio needs a probe that one task
+                # wins, so no task reports a heap position while the ban is active.
+                if task.include_audio or breaker.get_current_level() == IPBanLevel.FULLY_BANNED:
                     return response
-            position = self._task_queue.position(task.id)
+
+                async def unbanned(entry: QueueEntry) -> bool:
+                    queued = await self.db.get_task(entry[2])
+                    return queued is not None and not queued.include_audio
+
+                # Subtitle-only tasks rank among the tasks that can actually run.
+                response.position = await self._task_queue.position(task.id, unbanned)
+                return response
+            position = await self._task_queue.position(task.id)
             response.position = position
-            if position is None or (breaker and breaker.get_current_level() != IPBanLevel.NORMAL):
+            if position is None:
                 return response
             # Estimate wait time based on task type
             # 字幕任务使用短间隔估算，音频/混合任务使用长间隔估算
@@ -803,7 +832,6 @@ class TaskService:
                     self.settings.audio_interval_min + self.settings.audio_interval_max
                 ) / 2
             response.estimated_wait = int(position * avg_interval)
-
         # Add progress for downloading tasks
         elif task.status == TaskStatus.DOWNLOADING:
             response.progress = task.progress

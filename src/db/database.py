@@ -11,7 +11,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Optional, Sequence
 
 import aiosqlite
 
@@ -448,6 +448,14 @@ class Database:
 
     # ==================== Video Resource Operations ====================
 
+    # Keys of video_info JSON that a manual upload may supply itself.
+    MANUAL_METADATA_FIELDS = frozenset(
+        {"title", "author", "channel_id", "duration", "description", "upload_date",
+         "view_count", "thumbnail"}
+    )
+    # Internal JSON key listing the fields the user actually typed; never part of VideoInfo.
+    MANUAL_FIELDS_KEY = "_manual_fields"
+
     async def get_video_resource(self, video_id: str) -> Optional[VideoResource]:
         """
         Get video resource by video ID.
@@ -498,6 +506,7 @@ class Database:
         video_id: str,
         video_info: Optional[VideoInfo] = None,
         has_native_transcript: Optional[bool] = None,
+        manual_fields: Sequence[str] = (),
     ) -> None:
         """
         Update video resource information.
@@ -506,6 +515,8 @@ class Database:
             video_id: YouTube video ID.
             video_info: Video metadata to update.
             has_native_transcript: Whether video has native subtitles.
+            manual_fields: Fields of video_info typed by the user in this update.
+                Those fields stay as first published; every other field is refreshed.
         """
         now = datetime.now(timezone.utc)
         updates = ["updated_at = ?"]
@@ -514,22 +525,25 @@ class Database:
         async with self.transaction():
             if video_info is not None:
                 data = video_info.to_dict()
-                # The manual audio row is the durable publication marker, including
-                # for older uploads. Keep its identity fields, but refresh other metadata.
                 cursor = await self.execute(
-                    """
-                    SELECT video_info FROM video_resources WHERE video_id = ?
-                      AND EXISTS (SELECT 1 FROM files WHERE video_id = ?
-                                  AND file_type = 'audio' AND upload_source = 'manual')
-                    """,
-                    (video_id, video_id),
+                    "SELECT video_info FROM video_resources WHERE video_id = ?", (video_id,)
                 )
                 row = await cursor.fetchone()
-                if row and row[0]:
-                    published = json.loads(row[0])
-                    for field in ("title", "author"):
-                        if published.get(field):
-                            data[field] = published[field]
+                previous = json.loads(row[0]) if row and row[0] else {}
+                manual = sorted(
+                    {field for field in previous.get(self.MANUAL_FIELDS_KEY, ())
+                     if field in self.MANUAL_METADATA_FIELDS}
+                    | {field for field in manual_fields if field in self.MANUAL_METADATA_FIELDS}
+                )
+                if manual:
+                    # Only typed fields are frozen; a concurrent automatic refresh
+                    # may still fill or update everything else.
+                    typed_before = set(previous.get(self.MANUAL_FIELDS_KEY, ()))
+                    data.update(
+                        {field: previous[field] for field in typed_before - set(manual_fields)
+                         if previous.get(field)}
+                    )
+                    data[self.MANUAL_FIELDS_KEY] = manual
                 updates.append("video_info = ?")
                 params.append(json.dumps(data))
 
