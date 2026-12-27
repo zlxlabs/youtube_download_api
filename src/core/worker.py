@@ -1095,14 +1095,15 @@ class DownloadWorker:
             if await self._try_transcript_fallback(task, error.error_code):
                 return
 
+        public_message = (
+            "No configured resource downloader is available"
+            if isinstance(error, DownloaderNotAvailable) else error.error_code.value
+        )
         await self.db.update_task_status(
             task_id=task.id,
             status=TaskStatus.FAILED,
             error_code=error.error_code,
-            error_message=(
-                "No configured resource downloader is available"
-                if isinstance(error, DownloaderNotAvailable) else error.error_code.value
-            ),
+            error_message=public_message,
             failure_details=self._build_failure_details(error),
         )
 
@@ -1121,7 +1122,7 @@ class DownloadWorker:
                 )) or None
 
             await self.notify_service.notify_failed(
-                task_updated, error.message, failed_downloaders=failed_downloaders
+                task_updated, public_message, failed_downloaders=failed_downloaders
             )
 
             if task_updated.callback_url:
@@ -1131,6 +1132,7 @@ class DownloadWorker:
         """Deliver cached or newly fetched captions after audio retries are exhausted."""
         existing_files = await self.file_service.get_all_files_for_video(task.video_id)
         existing_transcript = existing_files.get("transcript")
+        result: dict
         if existing_transcript:
             result = {
                 "audio_file_id": None,

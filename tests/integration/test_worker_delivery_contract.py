@@ -46,7 +46,7 @@ def stack(test_db, test_settings, file_service):
     return worker, ytdlp
 
 
-def candidate(name, error=None, *, metadata_only=False):
+def candidate(name, error=None):
     async def deliver(*, output_dir, include_audio, include_transcript, **kwargs):
         if error:
             raise error
@@ -60,7 +60,7 @@ def candidate(name, error=None, *, metadata_only=False):
         )
 
     downloader = Mock(
-        supports_resource_download=not metadata_only, is_available=True,
+        supports_resource_download=True, is_available=True,
         download_resources=AsyncMock(side_effect=deliver),
         fetch_metadata=AsyncMock(return_value={'live_broadcast_content': 'none'}),
         should_retry=Mock(return_value=False),
@@ -155,6 +155,7 @@ async def test_committed_delivery_is_the_webhook_and_polling_result(stack, webho
             [('audio', 403), ('transcript', 403)] if mode == 'both_403' else [('audio', 403)]
         )
         assert PRIVATE_DETAIL not in saved.failure_details
+        assert PRIVATE_DETAIL not in worker.notify_service.notify_failed.await_args.args[1]
         assert polled['result'] is published.get('result') is None
     else:
         partial = mode in {'audio_403', 'reused'}
@@ -293,6 +294,7 @@ async def test_unavailable_scenario_does_not_escape_to_metadata_provider(stack, 
     with pytest.raises(DownloaderNotAvailable):
         await worker.downloader_manager.download_with_fallback(URL, VIDEO, tmp_path, True, False)
     ytdlp.download_resources.assert_not_awaited()
+    ytdlp.fetch_metadata.assert_not_awaited()
     assert (await worker.downloader_manager.get_metadata(URL, VIDEO))['live_broadcast_content'] == 'none'
     ytdlp.fetch_metadata.assert_awaited_once()
 
@@ -321,6 +323,25 @@ async def test_resource_terminal_boundary(stack, tmp_path, audio, code, continue
             await worker.downloader_manager.download_with_fallback(*args)
         assert exc.value.error_code == code
         last.download_resources.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_completed_result_ignores_legacy_list_details(stack, tmp_path):
+    worker, _ = stack
+    task = Task(id='legacy', video_id=VIDEO, video_url=URL, status=TaskStatus.PENDING)
+    await worker.db.create_task(task)
+    source = tmp_path / 'test.en.srt'
+    source.write_bytes(b'fixture')
+    transcript = await worker.file_service.create_file_record(VIDEO, FileType.TRANSCRIPT, source)
+    await worker.db.update_task_completed(
+        task.id, transcript_file_id=transcript.id, partial_success=True,
+        failure_details='[{"error_code":"DOWNLOAD_FAILED"}]',
+    )
+    saved = await worker.db.get_task(task.id)
+    polled = (await worker.task_service.get_task(task.id)).result
+    pushed = (await worker.callback_service._build_payload(saved)).result
+    assert polled == pushed
+    assert polled.partial_success and polled.failure_details is None
 
 
 @pytest.mark.asyncio

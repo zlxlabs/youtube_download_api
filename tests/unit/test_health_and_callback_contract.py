@@ -114,6 +114,11 @@ async def test_cached_request_sends_signed_webhook_without_queueing_download(web
         "task_id": task_id, "status": "completed", "video_id": VIDEO_ID,
         "video_info": None, "error": None,
         "expires_at": stored.expires_at.isoformat().replace("+00:00", "Z"),
+        "result": {
+            "has_transcript": True, "audio_fallback": False,
+            "reused_audio": False, "reused_transcript": True,
+            "partial_success": False, "failure_details": None,
+        },
         "files": {"audio": None, "transcript": {
             "url": f"/api/v1/files/{stored.id}", "size": 2,
             "format": "json", "bitrate": None, "language": "en",
