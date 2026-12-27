@@ -26,13 +26,13 @@ import pytest
 import pytest_asyncio
 
 from src.config import Settings
-from src.core.ip_ban_breaker import IPBanCircuitBreaker, calculate_ban_recovery_time
-from src.core.ip_ban_models import IPBanLevel, IPBanStateChangeContext
-from src.core.worker import (
+from src.core.ip_ban_breaker import (
     FULL_BAN_AUDIO_MIN_WAIT_MULTIPLIER,
-    MIN_DELAY_SECONDS_FLOOR,
-    DownloadWorker,
+    IPBanCircuitBreaker,
+    calculate_ban_recovery_time,
 )
+from src.core.ip_ban_models import IPBanLevel, IPBanStateChangeContext
+from src.core.worker import MIN_DELAY_SECONDS_FLOOR, DownloadWorker
 from src.db.database import Database
 from src.db.models import Task, TaskPriority, TaskStatus
 from src.utils.logger import logger as app_logger

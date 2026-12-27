@@ -20,6 +20,7 @@ from src.downloaders.manager import DownloaderManager
 from src.downloaders.tikhub_downloader import TikHubDownloader
 from src.utils.logger import logger as app_logger
 from src.services.file_service import FileService
+from src.services.task_service import TaskService
 from src.services.tikhub_service import TikHubError, TikHubService, fetch_caption_content
 
 TEST_VIDEO_ID = "dQw4w9WgXcQ"
@@ -150,11 +151,11 @@ async def stack(test_db, tmp_path):
 
 
 def _make_worker(stack: TikHubStack) -> DownloadWorker:
-    task_service = MagicMock()
-    task_service.task_queue.put = AsyncMock()
+    files = FileService(stack.db, stack.settings)
+    task_service = TaskService(stack.db, stack.settings, files)
     worker = DownloadWorker(
         db=stack.db, settings=stack.settings, task_service=task_service,
-        file_service=FileService(stack.db, stack.settings), callback_service=MagicMock(),
+        file_service=files, callback_service=MagicMock(),
         notify_service=AsyncMock(), downloader_manager=stack.manager, metrics_collector=None,
     )
     worker._check_ip_ban_and_decide = AsyncMock(return_value=None)
@@ -168,7 +169,7 @@ async def _run_task(stack, worker, include_audio, include_transcript, task_id):
         priority=TaskPriority.NORMAL, created_at=datetime.now(timezone.utc), retry_count=0,
     )
     await stack.db.create_task(task)
-    worker.task_service.get_next_task = AsyncMock(return_value=task)
+    await worker.task_service.requeue_task(task.id)
     worker._running = True
     with patch("src.core.worker.asyncio.sleep", new_callable=AsyncMock):
         await worker._process_next_task()

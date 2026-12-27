@@ -96,9 +96,9 @@ def mock_task_service() -> AsyncMock:
     """
     svc = AsyncMock()
 
-    # Default: create_task returns a pending task
-    svc.create_task.return_value = _make_task_response(
-        message="Task created successfully"
+    # Default: a newly persisted pending task.
+    svc.create_task_with_outcome.return_value = (
+        _make_task_response(message="Task created successfully"), True,
     )
 
     # Default: list_tasks returns an empty list
@@ -223,7 +223,7 @@ class TestCreateTask:
         assert body["status"] == TaskStatus.PENDING.value
 
         # Verify the service was called with parsed request
-        mock_task_service.create_task.assert_awaited_once()
+        mock_task_service.create_task_with_outcome.assert_awaited_once()
 
     def test_create_task_with_priority(
         self, client: TestClient, mock_task_service: AsyncMock
@@ -236,7 +236,7 @@ class TestCreateTask:
         )
         assert response.status_code == status.HTTP_201_CREATED
         # Verify the request object passed to service has urgent priority
-        call_args = mock_task_service.create_task.call_args
+        call_args = mock_task_service.create_task_with_outcome.call_args
         request_obj = call_args[0][0]
         assert request_obj.priority == TaskPriority.URGENT
 
@@ -292,7 +292,7 @@ class TestCreateTask:
         self, client: TestClient, mock_task_service: AsyncMock
     ) -> None:
         """ValueError from service should map to 400 Bad Request."""
-        mock_task_service.create_task.side_effect = ValueError("bad input")
+        mock_task_service.create_task_with_outcome.side_effect = ValueError("bad input")
         response = client.post(
             "/api/v1/tasks",
             json={"video_url": TEST_VIDEO_URL},
@@ -308,7 +308,7 @@ class TestCreateTask:
         视频被前置检查判定为不可下载（如直播中）时，应返回 422，
         body 中包含 error_code / message / video_id 三个字段。
         """
-        mock_task_service.create_task.side_effect = VideoNotDownloadableError(
+        mock_task_service.create_task_with_outcome.side_effect = VideoNotDownloadableError(
             video_id=TEST_VIDEO_ID,
             error_code=ErrorCode.VIDEO_LIVE_STREAM,
             message="Video is a live broadcast (status: live), not available for download",
@@ -328,7 +328,7 @@ class TestCreateTask:
         self, client: TestClient, mock_task_service: AsyncMock
     ) -> None:
         """视频不可用（已删除等）同样应返回 422，error_code 对应透传。"""
-        mock_task_service.create_task.side_effect = VideoNotDownloadableError(
+        mock_task_service.create_task_with_outcome.side_effect = VideoNotDownloadableError(
             video_id=TEST_VIDEO_ID,
             error_code=ErrorCode.VIDEO_UNAVAILABLE,
             message="Video not found",
@@ -392,7 +392,7 @@ class TestCreateTask:
         self, client: TestClient, mock_task_service: AsyncMock
     ) -> None:
         """Unhandled exception from service should return 500."""
-        mock_task_service.create_task.side_effect = RuntimeError("boom")
+        mock_task_service.create_task_with_outcome.side_effect = RuntimeError("boom")
         response = client.post(
             "/api/v1/tasks",
             json={"video_url": TEST_VIDEO_URL},

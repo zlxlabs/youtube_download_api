@@ -1329,6 +1329,38 @@ class Database:
                 logger.warning(f"Reset {count} downloading tasks to pending")
             return count
 
+    async def transition_pending_task(
+        self, task_id: str, status: TaskStatus, *, started_at: datetime | None = None,
+    ) -> bool:
+        """Arbitrate claim vs. cancellation in SQLite; only one writer can win."""
+        async with self.transaction():
+            cursor = await self.execute(
+                """
+                UPDATE tasks SET status = ?,
+                    started_at = CASE WHEN ? = 'downloading' THEN ? ELSE started_at END
+                WHERE id = ? AND status = 'pending'
+                """,
+                (status.value, status.value, started_at or datetime.now(timezone.utc), task_id),
+            )
+            return cursor.rowcount == 1
+
+    async def release_task_claim(self, task_id: str, started_at: datetime) -> None:
+        """Undo only this dispatch's claim, even if commit acknowledgement was lost."""
+        async def release() -> None:
+            async with self.transaction():
+                await self.execute(
+                    """
+                    UPDATE tasks SET status = 'pending', started_at = NULL
+                    WHERE id = ? AND status = 'downloading' AND started_at = ?
+                    """,
+                    (task_id, started_at),
+                )
+
+        # Dispatch cleanup must reach its own transaction boundary before re-enqueue.
+        cancellation = await _finish_transaction(release())
+        if cancellation is not None:
+            raise cancellation
+
     async def get_queue_position(self, task_id: str) -> int:
         """
         Get task position in queue.

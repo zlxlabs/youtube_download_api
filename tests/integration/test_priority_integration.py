@@ -234,7 +234,7 @@ async def test_task_restore_handles_more_than_single_batch(test_db, task_service
     # 出队顺序应与创建顺序一致，验证恢复过程未打乱/遗漏/重复任何任务。
     dequeued_ids = []
     while not task_service.task_queue.empty():
-        _, task_id = await task_service.task_queue.get()
+        _, _, task_id = await task_service.task_queue.get()
         dequeued_ids.append(task_id)
 
     expected_ids = [f"restore-task-{i:04d}" for i in range(total)]
