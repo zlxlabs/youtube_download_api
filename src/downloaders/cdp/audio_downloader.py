@@ -13,7 +13,7 @@ import random
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, TypeVar
 from urllib.parse import parse_qs, urlparse
 
 try:
@@ -62,6 +62,26 @@ def _is_nsig_error(error_msg: str) -> bool:
     """
     error_lower = error_msg.lower()
     return any(pattern.lower() in error_lower for pattern in NSIG_ERROR_PATTERNS)
+
+
+_T = TypeVar("_T")
+
+
+async def _run_ytdlp_with_cookie(
+    call: Callable[[str, dict], _T], video_url: str, options: dict,
+) -> _T:
+    """取消不能停止线程；yt-dlp 退出前可能仍在读写临时 Cookie。"""
+    worker = asyncio.create_task(asyncio.to_thread(call, video_url, options))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        drained = asyncio.gather(worker, return_exceptions=True)
+        while not drained.done():
+            try:
+                await asyncio.shield(drained)
+            except asyncio.CancelledError:
+                continue  # 再次取消也不能提前释放同一消费者持有的文件。
+        raise
 
 
 class AudioDownloader:
@@ -445,7 +465,7 @@ class AudioDownloader:
 
         try:
             # 在线程池中执行（避免阻塞）
-            info = await asyncio.to_thread(self._ytdlp_extract_info, video_url, ydl_opts)
+            info = await _run_ytdlp_with_cookie(self._ytdlp_extract_info, video_url, ydl_opts)
 
             if not info:
                 raise DownloaderError(
@@ -497,7 +517,7 @@ class AudioDownloader:
                 itag=self._parse_itag(audio_url),
                 mime_type=info.get("ext", "m4a"),
                 title=info.get("title", f"youtube_{video_id}"),
-                filesize=info.get("filesize") or info.get("filesize_approx"),
+                filesize=info.get("filesize"),  # 不把 filesize_approx 当作精确长度
                 ext=ext or "m4a",
             )
 
@@ -648,8 +668,7 @@ class AudioDownloader:
 
         从 extract_video_info 中提取出来以隔离 yt-dlp 调用和结果解析。
         """
-        # 在线程池中执行（避免阻塞）
-        info = await asyncio.to_thread(self._ytdlp_extract_info, video_url, ydl_opts)
+        info = await _run_ytdlp_with_cookie(self._ytdlp_extract_info, video_url, ydl_opts)
 
         if not info:
             raise DownloaderError(
@@ -678,7 +697,7 @@ class AudioDownloader:
                         itag=self._parse_itag(audio_url),
                         mime_type=ext,
                         title=title,
-                        filesize=info.get("filesize") or info.get("filesize_approx"),
+                        filesize=info.get("filesize"),
                         ext=ext,
                     )
                     logger.info(
@@ -1460,7 +1479,9 @@ class AudioDownloader:
                                 stop_fallback=True,
                             )
 
-                        return write_range_chunk(response, part_file, start, end, self.downloader_name)
+                        return write_range_chunk(
+                            response, part_file, start, end, expected_size, self.downloader_name
+                        )
                     finally:
                         response.close()
 
@@ -1744,11 +1765,7 @@ class AudioDownloader:
         }
 
         try:
-            # 在线程池中执行（避免阻塞）
-            downloaded_path = await asyncio.to_thread(
-                self._ytdlp_download_sync, video_url, ydl_opts
-            )
-            return downloaded_path
+            return await _run_ytdlp_with_cookie(self._ytdlp_download_sync, video_url, ydl_opts)
         except Exception as e:
             logger.error(f"[{self.downloader_name}] yt-dlp download failed: {e}")
             return None

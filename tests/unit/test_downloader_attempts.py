@@ -199,7 +199,6 @@ async def test_cdp_connection_error_keeps_exception_type(test_settings, tmp_path
     monkeypatch.setattr(CDPDownloader, "_browser", None)
     monkeypatch.setattr(CDPDownloader, "_playwright", None)
     downloader = CDPDownloader(settings)
-    monkeypatch.setattr(downloader, "_update_circuit_breaker", AsyncMock())
     playwright = MagicMock()
     playwright.chromium.connect_over_cdp = AsyncMock(side_effect=httpx.ConnectTimeout(""))
     playwright.stop = AsyncMock()

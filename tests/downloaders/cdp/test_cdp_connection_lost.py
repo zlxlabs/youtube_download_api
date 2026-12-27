@@ -1,88 +1,95 @@
-"""
-测试 CDP 下载器浏览器连接断开检测逻辑。
+"""验证下载异常与共享 Browser 生命周期隔离。"""
 
-验证 _is_browser_connection_lost 能正确识别各种连接断开错误，
-特别是之前遗漏的 WriteUnixTransport closed 错误。
-"""
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 
-from src.downloaders.cdp.downloader import CDPDownloader
-
-
-class TestIsBrowserConnectionLost:
-    """测试 _is_browser_connection_lost 方法"""
-
-    def test_target_closed(self):
-        """原有场景: Playwright target closed"""
-        msg = "target closed"
-        assert CDPDownloader._is_browser_connection_lost(msg) is True
-
-    def test_target_page_closed(self):
-        """原有场景: Playwright target page closed"""
-        msg = "page's target closed"
-        assert CDPDownloader._is_browser_connection_lost(msg) is True
-
-    def test_write_unix_transport_closed(self):
-        """修复的核心场景: WriteUnixTransport closed"""
-        msg = (
-            "browsercontext.new_page: unable to perform operation on "
-            "<writeunixtransport closed=true reading=false 0x1460dc64a740>; "
-            "the handler is closed"
-        )
-        assert CDPDownloader._is_browser_connection_lost(msg) is True
-
-    def test_handler_closed_generic(self):
-        """通用 handler closed 错误"""
-        msg = "the handler is closed"
-        assert CDPDownloader._is_browser_connection_lost(msg) is True
-
-    def test_connection_closed(self):
-        """通用连接关闭错误"""
-        msg = "connection closed unexpectedly"
-        assert CDPDownloader._is_browser_connection_lost(msg) is True
-
-    def test_websocket_connection_closed(self):
-        """WebSocket 连接关闭"""
-        msg = "websocket connection closed"
-        assert CDPDownloader._is_browser_connection_lost(msg) is True
-
-    def test_normal_download_error(self):
-        """普通下载错误不应触发连接清理"""
-        msg = "http 403 forbidden"
-        assert CDPDownloader._is_browser_connection_lost(msg) is False
-
-    def test_timeout_error(self):
-        """超时错误不应触发连接清理"""
-        msg = "timeout 30000ms exceeded"
-        assert CDPDownloader._is_browser_connection_lost(msg) is False
-
-    def test_network_error(self):
-        """网络错误不应触发连接清理"""
-        msg = "net::err_connection_refused"
-        assert CDPDownloader._is_browser_connection_lost(msg) is False
-
-    def test_page_crash(self):
-        """页面崩溃不应触发连接清理（页面级别，非浏览器级别）"""
-        msg = "page crashed"
-        assert CDPDownloader._is_browser_connection_lost(msg) is False
+from src.config import Settings
+from src.db.models import ErrorCode
+from src.downloaders.cdp import downloader as cdp
+from src.downloaders.cdp.models import AudioInfo, ExtractedInfo
+from src.downloaders.exceptions import DownloaderError
 
 
-class TestMatchConnectionError:
-    """测试 _match_connection_error 方法的日志输出"""
+@pytest.fixture
+def connection(monkeypatch, tmp_path):
+    monkeypatch.setattr(cdp.CDPDownloader, "_browser_lock", None)
+    monkeypatch.setattr(cdp.CDPDownloader, "_cdp_health_status", {})
+    browser = MagicMock(contexts=[MagicMock()])
+    browser.is_connected.return_value = True
+    driver = AsyncMock()
+    monkeypatch.setattr(cdp.CDPDownloader, "_browser", browser)
+    monkeypatch.setattr(cdp.CDPDownloader, "_playwright", driver)
+    factory = MagicMock()
+    factory.return_value.start = AsyncMock()
+    monkeypatch.setattr(cdp, "async_playwright", factory)
+    settings = Settings(
+        _env_file=None, api_key="test-key", data_dir=tmp_path, cdp_enabled=True,
+        cdp_urls="http://cdp.test:9222", cdp_human_behavior_enabled=False,
+        cdp_circuit_failure_threshold=1,
+    )
+    return cdp.CDPDownloader(settings), browser, driver, factory
 
-    def test_target_closed_label(self):
-        msg = "target closed"
-        assert CDPDownloader._match_connection_error(msg) == "target closed"
 
-    def test_handler_closed_label(self):
-        msg = "the handler is closed"
-        assert CDPDownloader._match_connection_error(msg) == "handler closed"
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["media connection closed", "the handler is closed"])
+async def test_video_failure_keeps_live_browser_and_does_not_pause_cdp(connection, tmp_path, monkeypatch, message):
+    downloader, browser, driver, factory = connection
+    video_failure = DownloaderError(message=message, error_code=ErrorCode.CDP_DOWNLOAD_FAILED, downloader="cdp")
+    page = MagicMock(close=AsyncMock())
+    monkeypatch.setattr(downloader._behavior_simulator, "quick_fetch_data", AsyncMock(
+        return_value=(page, tmp_path / "unused", {}, None, []),
+    ))
+    monkeypatch.setattr(downloader, "_sync_cookie_to_shared_location", AsyncMock())
+    audio = AudioInfo("https://example.test/audio", None, "webm", "test", None, "webm")
+    monkeypatch.setattr(downloader._audio_downloader, "extract_video_info", AsyncMock(
+        return_value=ExtractedInfo(audio),
+    ))
+    monkeypatch.setattr(downloader._audio_downloader, "download_audio", AsyncMock(side_effect=video_failure))
+    warn = MagicMock(wraps=cdp.logger.warning)
+    monkeypatch.setattr(cdp.logger, "warning", warn)
 
-    def test_connection_closed_label(self):
-        msg = "connection closed"
-        assert CDPDownloader._match_connection_error(msg) == "connection closed"
+    with pytest.raises(DownloaderError) as failure:
+        await downloader.download_resources("https://example.test/video", "test", tmp_path)
 
-    def test_unknown_label(self):
-        msg = "some other error"
-        assert CDPDownloader._match_connection_error(msg) == "unknown connection error"
+    assert failure.value is video_failure
+    assert (cdp.CDPDownloader._browser is browser, downloader.is_available) == (True, True)
+    assert not any("Circuit breaker OPEN" in call.args[0] for call in warn.call_args_list)
+    assert (await downloader._get_browser())[0] is browser
+    driver.stop.assert_not_awaited()
+    factory.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_late_error_from_old_browser_does_not_clear_replacement(connection, tmp_path, monkeypatch):
+    downloader, old_browser, old_driver, factory = connection
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def old_context(browser):
+        assert browser is old_browser
+        entered.set()
+        await release.wait()
+        raise PlaywrightError("Target page, context or browser has been closed")
+
+    monkeypatch.setattr(downloader, "_get_or_create_context", old_context)
+    new_browser = MagicMock()
+    new_browser.is_connected.return_value = True
+    new_driver = factory.return_value.start.return_value
+    new_driver.chromium.connect_over_cdp.return_value = new_browser
+
+    task = asyncio.create_task(downloader.download_resources("https://example.test/video", "test", tmp_path))
+    await entered.wait()
+    old_browser.is_connected.return_value = False
+    assert (await downloader._get_browser())[0] is new_browser
+    old_driver.stop.assert_awaited_once()
+    release.set()
+    with pytest.raises(PlaywrightError, match="Target.*closed"):
+        await task
+
+    assert cdp.CDPDownloader._browser is new_browser
+    assert (await downloader._get_browser())[0] is new_browser
+    new_driver.stop.assert_not_awaited()
+    factory.assert_called_once()

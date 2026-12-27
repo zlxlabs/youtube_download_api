@@ -20,6 +20,7 @@ import random
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
+from uuid import uuid4
 
 from cachetools import TTLCache
 
@@ -39,23 +40,11 @@ from src.db.models import ErrorCode
 from src.downloaders.base import BaseDownloader
 from src.downloaders.cdp.audio_downloader import AudioDownloader
 from src.downloaders.cdp.human_behavior import HumanBehaviorSimulator
-from src.downloaders.cdp.models import (
-    AudioInfo,
-    CDPHealthStatus,
-    CDPInstanceHealth,
-)
+from src.downloaders.cdp.models import CDPInstanceHealth
 from src.downloaders.cdp.subtitle_fetcher import describe_exception
 from src.downloaders.exceptions import DownloaderError
 from src.downloaders.models import DownloaderResult, DownloaderType, VideoMetadata
 from src.utils.logger import logger
-
-# 延迟导入通知服务（避免循环依赖）
-try:
-    from src.services.notify import NotificationService
-    NOTIFICATION_AVAILABLE = True
-except ImportError:
-    NOTIFICATION_AVAILABLE = False
-    NotificationService = None  # type: ignore[assignment, misc]
 
 
 class CDPDownloader(BaseDownloader):
@@ -73,7 +62,7 @@ class CDPDownloader(BaseDownloader):
     8. 下载音频（三层降级）
     9. 主流程立即返回结果
     10. 后台任务继续模拟人类行为（30-60秒）
-    11. 后台任务清理临时文件和关闭 Page
+    11. 主流程清理临时 Cookie；后台任务仅管理 Page
 
     并发安全性：
     - 共享 Browser 实例（所有任务共享同一个 CDP 连接）
@@ -86,16 +75,9 @@ class CDPDownloader(BaseDownloader):
     _playwright: Optional["Playwright"] = None  # Playwright client (node driver)
     _browser: Optional[Browser] = None
     _browser_lock: Optional[asyncio.Lock] = None  # 延迟初始化
-    _last_health_check: float = 0
     _cdp_health_status: Dict[str, CDPInstanceHealth] = {}
 
-    # 熔断器状态（全局）
-    _circuit_breaker_state: str = "CLOSED"  # CLOSED/OPEN/HALF_OPEN
-    _circuit_open_until: float = 0
-    _health_check_failures: int = 0
-
-    # 通知服务缓存：使用 TTLCache 防止 key 无界累积
-    # maxsize=512 上限保护，ttl=600s 兜底（业务侧仍按 cdp_notify_cooldown 判定节流）
+    # 保留已有运行时指标的缓存读取接口。
     _notification_cache: TTLCache = TTLCache(maxsize=512, ttl=600)
 
     def __init__(self, settings: Settings):
@@ -106,7 +88,6 @@ class CDPDownloader(BaseDownloader):
             settings: 应用配置
         """
         self.settings = settings
-        self._notify_service: Optional[NotificationService] = None
 
         # 后台 fire-and-forget 任务的强引用集合
         # asyncio 的已知坑：仅持有 task 局部变量会被 GC 提前回收，任务中断
@@ -219,14 +200,7 @@ class CDPDownloader(BaseDownloader):
 
     @property
     def is_available(self) -> bool:
-        """
-        检查下载器是否可用。
-
-        检查项：
-        1. CDP_ENABLED 配置
-        2. Playwright 库是否可用
-        3. 熔断器是否开启
-        """
+        """检查 CDP 配置和 Playwright 依赖是否可用。"""
         if not self.settings.cdp_enabled:
             return False
 
@@ -234,103 +208,7 @@ class CDPDownloader(BaseDownloader):
             logger.warning("[cdp] Playwright not installed")
             return False
 
-        # 检查熔断器
-        if CDPDownloader._circuit_breaker_state == "OPEN":
-            if time.time() < CDPDownloader._circuit_open_until:
-                return False
-            else:
-                # 进入半开状态
-                CDPDownloader._circuit_breaker_state = "HALF_OPEN"
-                logger.info("[cdp] Circuit breaker entering HALF_OPEN state")
-
         return True
-
-    async def health_check(self) -> CDPHealthStatus:
-        """
-        健康检查：测试 CDP 连接。
-
-        检查项：
-        1. CDP 服务是否可达
-        2. 能否成功创建 Browser 连接
-        3. 更新熔断器状态
-
-        Returns:
-            CDPHealthStatus: 健康状态信息
-
-        副作用：
-            - 更新熔断器状态
-            - 连接失败时发送企微通知（带频率限制）
-        """
-        now = time.time()
-
-        # 避免频繁健康检查
-        if now - CDPDownloader._last_health_check < self.settings.cdp_health_check_interval:
-            return CDPHealthStatus(
-                is_healthy=CDPDownloader._circuit_breaker_state != "OPEN",
-                last_check_time=CDPDownloader._last_health_check,
-                consecutive_failures=CDPDownloader._health_check_failures,
-                circuit_state=CDPDownloader._circuit_breaker_state,
-                circuit_open_until=CDPDownloader._circuit_open_until,
-            )
-
-        CDPDownloader._last_health_check = now
-
-        try:
-            # 尝试获取 Browser 连接
-            browser, cdp_url = await self._get_browser()
-
-            # 简单验证：检查是否可以创建 Context
-            context = await browser.new_context()
-            await context.close()
-
-            # 健康检查成功
-            await self._update_circuit_breaker(success=True)
-
-            logger.info(
-                "[cdp] Health check passed",
-                extra={
-                    "event": "cdp_health_check",
-                    "success": True,
-                    "circuit_state": CDPDownloader._circuit_breaker_state,
-                    "cdp_url": cdp_url,
-                },
-            )
-
-            return CDPHealthStatus(
-                is_healthy=True,
-                last_check_time=now,
-                consecutive_failures=0,
-                circuit_state=CDPDownloader._circuit_breaker_state,
-                circuit_open_until=0,
-            )
-
-        except Exception as e:
-            error_msg = describe_exception(e)
-
-            # 健康检查失败
-            await self._update_circuit_breaker(success=False)
-
-            # 发送通知（带频率限制）
-            await self._notify_connection_failure(error_msg, "health_check")
-
-            logger.warning(
-                "[cdp] Health check failed",
-                extra={
-                    "event": "cdp_health_check",
-                    "success": False,
-                    "error": error_msg[:200],
-                    "consecutive_failures": CDPDownloader._health_check_failures,
-                    "circuit_state": CDPDownloader._circuit_breaker_state,
-                },
-            )
-
-            return CDPHealthStatus(
-                is_healthy=False,
-                last_check_time=now,
-                consecutive_failures=CDPDownloader._health_check_failures,
-                circuit_state=CDPDownloader._circuit_breaker_state,
-                circuit_open_until=CDPDownloader._circuit_open_until,
-            )
 
     async def fetch_metadata(
         self,
@@ -380,9 +258,9 @@ class CDPDownloader(BaseDownloader):
             f"audio={include_audio}, transcript={include_transcript}"
         )
 
-        # 生成任务 ID（用于临时文件命名）
-        task_id = f"cdp_{video_id}_{int(time.time())}"
-        background_task_started = False  # 标志后台任务是否启动
+        # 同一视频的并发下载也必须各自拥有独立的临时 Cookie。
+        task_id = f"cdp_{video_id}_{uuid4().hex}"
+        browser: Optional[Browser] = None
 
         try:
             # 1. 获取共享的 Browser（多实例故障转移）
@@ -420,7 +298,7 @@ class CDPDownloader(BaseDownloader):
                     self._behavior_simulator._owned_pages.discard(kept_page)
 
                 # 6. 启动后台人类行为模拟（异步，不阻塞）
-                background_task_started = await self._start_background_behavior(
+                await self._start_background_behavior(
                     page, video_url, video_id, task_id, video_duration
                 )
 
@@ -500,65 +378,23 @@ class CDPDownloader(BaseDownloader):
                     success_parts.append(f"transcript={transcript_path.name}")
                 logger.info(f"[cdp] Successfully downloaded {video_id}: {', '.join(success_parts)}")
 
-                # 更新熔断器（成功）
-                await self._update_circuit_breaker(success=True)
-
                 return result
 
             finally:
-                # 不关闭 Context（保持复用）
-                # 仅在后台任务未启动时清理 Cookie
-                if not background_task_started:
-                    cookie_file = self.settings.data_dir / "tmp" / f"{task_id}.cookies.txt"
-                    if cookie_file.exists():
-                        cookie_file.unlink()
-                        logger.debug(f"[cdp] Cleaned up cookie file: {cookie_file}")
+                # 即使 quick_fetch_data 写入后尚未返回，也由主流程清理。
+                (self.settings.data_dir / "tmp" / f"{task_id}.cookies.txt").unlink(missing_ok=True)
 
         except Exception as e:
-            # 检查是否是浏览器连接已关闭的错误
-            error_msg = str(e).lower()
-            if self._is_browser_connection_lost(error_msg):
-                # 浏览器连接已断开，清空引用以便下次重连
+            if browser is not None:
                 assert CDPDownloader._browser_lock is not None
                 async with CDPDownloader._browser_lock:
-                    if CDPDownloader._browser is not None:
-                        logger.warning(
-                            f"[cdp] Browser connection lost ({self._match_connection_error(error_msg)}), "
-                            "clearing browser reference for reconnection"
-                        )
+                    # 页面或媒体连接关闭不代表共享 Browser 断开；忽略旧实例的迟到异常。
+                    if browser is CDPDownloader._browser and not browser.is_connected():
+                        logger.warning("[cdp] Browser disconnected; will reconnect on next use")
                         CDPDownloader._browser = None
 
-            # 更新熔断器（失败）
-            await self._update_circuit_breaker(success=False)
-
-            # 处理错误
-            await self._handle_download_error(e, video_id, task_id)
+            logger.error(f"[cdp] Download error for {video_id}: {describe_exception(e)}")
             raise
-
-    @staticmethod
-    def _is_browser_connection_lost(error_msg: str) -> bool:
-        """判断错误是否表示浏览器连接已断开（需要清空引用以触发重连）。"""
-        # "target closed" - Playwright CDP 连接目标关闭
-        if "target" in error_msg and "closed" in error_msg:
-            return True
-        # "the handler is closed" - 底层传输通道关闭（WriteUnixTransport closed）
-        if "handler" in error_msg and "closed" in error_msg:
-            return True
-        # "connection closed" - 通用连接关闭
-        if "connection" in error_msg and "closed" in error_msg:
-            return True
-        return False
-
-    @staticmethod
-    def _match_connection_error(error_msg: str) -> str:
-        """返回匹配到的连接错误类型（用于日志）。"""
-        if "target" in error_msg and "closed" in error_msg:
-            return "target closed"
-        if "handler" in error_msg and "closed" in error_msg:
-            return "handler closed"
-        if "connection" in error_msg and "closed" in error_msg:
-            return "connection closed"
-        return "unknown connection error"
 
     def should_retry(self, error: Exception) -> bool:
         """
@@ -783,7 +619,7 @@ class CDPDownloader(BaseDownloader):
         video_id: str,
         task_id: str,
         video_duration: Optional[float],
-    ) -> bool:
+    ) -> None:
         """
         启动后台人类行为模拟任务。
 
@@ -793,14 +629,11 @@ class CDPDownloader(BaseDownloader):
             video_id: 视频 ID
             task_id: 任务 ID
             video_duration: 视频时长
-
-        Returns:
-            bool: 是否启动了后台任务
         """
         if not self.settings.cdp_human_behavior_enabled or self.settings.cdp_quick_mode:
             # 快速模式：直接关闭页面
             await page.close()
-            return False
+            return
 
         task = asyncio.create_task(
             self._behavior_simulator.background_human_behavior(
@@ -822,7 +655,6 @@ class CDPDownloader(BaseDownloader):
                 logger.error(f"[cdp] Background task failed for {video_id}: {describe_exception(e)}")
 
         task.add_done_callback(handle_task_exception)
-        return True
 
     # ========== Cookie 同步方法 ==========
 
@@ -880,201 +712,3 @@ class CDPDownloader(BaseDownloader):
                     "error": detail,
                 }
             )
-
-    # ========== 熔断器管理 ==========
-
-    async def _update_circuit_breaker(self, success: bool):
-        """
-        更新熔断器状态。
-
-        状态机：
-        CLOSED → (连续失败 3 次) → OPEN
-        OPEN → (等待 30 分钟) → HALF_OPEN
-        HALF_OPEN → (成功 2 次) → CLOSED
-        HALF_OPEN → (失败 1 次) → OPEN
-        """
-        if success:
-            if CDPDownloader._circuit_breaker_state == "HALF_OPEN":
-                # 半开状态成功
-                CDPDownloader._health_check_failures = max(
-                    0, CDPDownloader._health_check_failures - 1
-                )
-                if (
-                    CDPDownloader._health_check_failures
-                    <= self.settings.cdp_circuit_half_open_success
-                ):
-                    CDPDownloader._circuit_breaker_state = "CLOSED"
-                    CDPDownloader._health_check_failures = 0
-                    logger.info("[cdp] Circuit breaker CLOSED (recovered)")
-
-                    # 发送恢复通知
-                    await self._notify_cdp_recovered()
-            else:
-                # 正常状态成功：重置失败计数
-                CDPDownloader._health_check_failures = 0
-        else:
-            # 失败
-            CDPDownloader._health_check_failures += 1
-
-            if CDPDownloader._circuit_breaker_state == "HALF_OPEN":
-                # 半开状态失败：重新打开
-                CDPDownloader._circuit_breaker_state = "OPEN"
-                CDPDownloader._circuit_open_until = (
-                    time.time() + self.settings.cdp_circuit_timeout
-                )
-                logger.warning("[cdp] Circuit breaker re-OPEN from HALF_OPEN")
-
-            elif (
-                CDPDownloader._health_check_failures
-                >= self.settings.cdp_circuit_failure_threshold
-            ):
-                # 连续失败达到阈值：打开熔断器
-                CDPDownloader._circuit_breaker_state = "OPEN"
-                CDPDownloader._circuit_open_until = (
-                    time.time() + self.settings.cdp_circuit_timeout
-                )
-                logger.warning(
-                    f"[cdp] Circuit breaker OPEN (failures: {CDPDownloader._health_check_failures})"
-                )
-
-                # 发送熔断器打开通知
-                await self._notify_circuit_breaker_open(
-                    CDPDownloader._health_check_failures,
-                    CDPDownloader._circuit_open_until,
-                )
-
-    async def _handle_download_error(
-        self,
-        error: Exception,
-        video_id: str,
-        task_id: str,
-    ):
-        """错误处理。"""
-        logger.error(f"[cdp] Download error for {video_id}: {describe_exception(error)}")
-
-    # ========== 通知方法 ==========
-
-    def _get_notify_service(self) -> Optional[NotificationService]:
-        """
-        获取通知服务实例（懒加载）。
-
-        Returns:
-            NotificationService 或 None（如果未配置）
-        """
-        if not NOTIFICATION_AVAILABLE:
-            return None
-
-        if self._notify_service is None:
-            try:
-                self._notify_service = NotificationService(self.settings)
-            except Exception as e:
-                logger.warning(f"[cdp] Failed to initialize NotificationService: {describe_exception(e)}")
-                return None
-
-        return self._notify_service
-
-    async def _notify_connection_failure(
-        self,
-        error: str,
-        context: str = "",
-    ) -> None:
-        """
-        发送 CDP 连接失败通知（带频率限制）。
-
-        Args:
-            error: 错误信息
-            context: 上下文（如 "health_check", "download"）
-        """
-        notify_service = self._get_notify_service()
-        if not notify_service:
-            return
-
-        # 频率限制：使用 error hash 作为 key
-        cache_key = f"cdp_conn_fail:{hash(error)}"
-        last_notify = CDPDownloader._notification_cache.get(cache_key, 0)
-        cooldown = self.settings.cdp_notify_cooldown
-
-        if time.time() - last_notify < cooldown:
-            logger.debug(f"[cdp] Connection failure notification throttled: {error[:50]}")
-            return
-
-        # 发送通知
-        try:
-            # 获取使用的 CDP URL（如果可能）
-            cdp_url = (
-                self.settings.cdp_url_list[0]
-                if self.settings.cdp_url_list
-                else "unknown"
-            )
-
-            await notify_service.notify_cdp_connection_failed(
-                error=error,
-                cdp_url=cdp_url,
-            )
-
-            CDPDownloader._notification_cache[cache_key] = time.time()
-
-            logger.info(
-                f"[cdp] Connection failure notification sent",
-                extra={
-                    "event": "cdp_connection_failed",
-                    "context": context,
-                    "cdp_url": cdp_url,
-                },
-            )
-
-        except Exception as e:
-            logger.error(f"[cdp] Failed to send connection failure notification: {describe_exception(e)}")
-
-    async def _notify_circuit_breaker_open(
-        self,
-        consecutive_failures: int,
-        open_until_timestamp: float,
-    ) -> None:
-        """
-        发送 CDP 熔断器打开通知。
-
-        Args:
-            consecutive_failures: 连续失败次数
-            open_until_timestamp: 熔断结束时间（Unix 时间戳）
-        """
-        notify_service = self._get_notify_service()
-        if not notify_service:
-            return
-
-        try:
-            await notify_service.notify_cdp_circuit_breaker_open(
-                consecutive_failures=consecutive_failures,
-                open_until_timestamp=open_until_timestamp,
-            )
-
-            logger.info(
-                "[cdp] Circuit breaker open notification sent",
-                extra={
-                    "event": "cdp_circuit_breaker_open",
-                    "consecutive_failures": consecutive_failures,
-                    "open_until": open_until_timestamp,
-                },
-            )
-
-        except Exception as e:
-            logger.error(f"[cdp] Failed to send circuit breaker notification: {describe_exception(e)}")
-
-    async def _notify_cdp_recovered(self) -> None:
-        """
-        发送 CDP 恢复通知。
-        """
-        notify_service = self._get_notify_service()
-        if not notify_service:
-            return
-
-        try:
-            await notify_service.notify_cdp_recovered()
-
-            logger.info(
-                "[cdp] CDP recovery notification sent",
-                extra={"event": "cdp_recovered"},
-            )
-
-        except Exception as e:
-            logger.error(f"[cdp] Failed to send CDP recovery notification: {describe_exception(e)}")

@@ -27,11 +27,7 @@ def reset_cdp_class_state():
     CDPDownloader._browser = None
     CDPDownloader._playwright = None
     CDPDownloader._browser_lock = None
-    CDPDownloader._last_health_check = 0
     CDPDownloader._cdp_health_status = {}
-    CDPDownloader._circuit_breaker_state = "CLOSED"
-    CDPDownloader._circuit_open_until = 0
-    CDPDownloader._health_check_failures = 0
     yield
     CDPDownloader._browser = None
     CDPDownloader._playwright = None
