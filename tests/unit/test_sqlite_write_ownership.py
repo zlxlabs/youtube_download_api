@@ -82,18 +82,23 @@ async def test_cancellation_rolls_back_first_delete_before_next_writer(test_db, 
     assert resource.video_info.title == "next writer"
 
 
-@pytest.mark.parametrize(("filename", "content", "error", "message"), [
-    ("upload.mp4", b"", ManualUploadError, "empty"),
-    ("upload.exe", b"audio", InvalidFileFormatError, "Unsupported"),
-    ("upload.mp4", b"audio", ManualUploadError, "cannot transcode"),
-    ("upload.mp4", b"audio", sqlite3.IntegrityError, "publication rejected"),
-    ("upload.mp4", b"audio", None, None),
-], ids=["empty", "format", "transcode", "publication", "success"])
+@pytest.mark.parametrize(("filename", "content", "error", "message", "shared"), [
+    ("upload.mp4", b"", ManualUploadError, "empty", True),
+    ("upload.exe", b"audio", InvalidFileFormatError, "Unsupported", True),
+    ("upload.mp4", b"audio", ManualUploadError, "cannot transcode", True),
+    ("upload.mp4", b"audio", sqlite3.IntegrityError, "publication rejected", True),
+    ("upload.mp4", b"audio", None, None, True),
+    ("upload.mp4", b"audio", None, None, False),
+], ids=["empty", "format", "transcode", "publication", "success", "new-parent"])
 async def test_only_published_manual_audio_updates_shared_metadata(
-    test_db, test_settings, file_service, filename, content, error, message
+    test_db, test_settings, file_service, filename, content, error, message, shared
 ):
-    await test_db.get_or_create_video_resource(VIDEO)
-    await test_db.update_video_resource(VIDEO, video_info=VideoInfo(title="Shared", author="Original"))
+    await test_db.execute("PRAGMA foreign_keys=ON")
+    pragma = await test_db.execute("PRAGMA foreign_keys")
+    assert (await pragma.fetchone())[0] == 1
+    if shared:
+        await test_db.get_or_create_video_resource(VIDEO)
+        await test_db.update_video_resource(VIDEO, video_info=VideoInfo(title="Shared", author="Original"))
     if error is sqlite3.IntegrityError:
         async with test_db.transaction() as conn:
             await conn.execute("""
@@ -109,7 +114,8 @@ async def test_only_published_manual_audio_updates_shared_metadata(
         return output
 
     converter = Mock(is_supported_format=Mock(return_value=True), transcode_to_m4a=AsyncMock(side_effect=transcode))
-    service = ManualUploadService(test_db, file_service, converter, Mock(), test_settings)
+    manager = Mock(get_metadata=AsyncMock(return_value=None))
+    service = ManualUploadService(test_db, file_service, converter, manager, test_settings)
     upload = UploadFile(io.BytesIO(content), filename=filename, size=len(content))
     args = (f"https://www.youtube.com/watch?v={VIDEO}", upload, {"title": "Manual", "author": "Uploader"})
     if error:
