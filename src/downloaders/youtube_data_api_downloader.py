@@ -6,11 +6,13 @@ YouTube Data API v3 下载器实现。
 
 import asyncio
 import re
+from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from googleapiclient.http import build_http
 
 from src.config import Settings
 from src.db.models import ErrorCode
@@ -188,14 +190,14 @@ class YoutubeDataApiDownloader(BaseDownloader):
                 id=video_id,
             )
 
-            # google-api-python-client 是同步库，request.execute() 会阻塞发起调用的
-            # 线程。若直接在协程里同步调用，asyncio.wait_for 等超时机制形同虚设——
-            # 它只能取消"等待"，取消不了一个已经在运行、尚未让出控制权的同步调用；
-            # 更严重的是，Google API 慢的时候会连带卡住同一进程里的整个事件循环，
-            # 拖慢所有并发请求（不只是本次调用）。因此把 execute() 丢进线程池执行，
-            # 让协程在等待期间把控制权还给事件循环。异常（HttpError/其他）会经由
-            # asyncio.to_thread 原样透传，不影响下面的 except 分支。
-            response = await asyncio.to_thread(request.execute)
+            # httplib2 的传输不能在线程之间共享；只复用 discovery service。
+            # Google 默认 socket 超时仍然生效，即使等待线程结果的协程已取消。
+            def execute_request() -> dict:
+                with closing(build_http()) as http:
+                    payload: dict = request.execute(http=http)
+                    return payload
+
+            response = await asyncio.to_thread(execute_request)
 
             # 检查是否找到视频
             if not response.get("items"):
@@ -249,7 +251,7 @@ class YoutubeDataApiDownloader(BaseDownloader):
             # metadata["available_captions"] = await self._get_caption_list(video_id)
 
             logger.info(
-                f"[youtube_data_api] ✓ Metadata fetched: {video_id} "
+                f"[youtube_data_api] Metadata fetched: {video_id} "
                 f"(title: {metadata.get('title', 'N/A')[:50]})"
             )
 
@@ -304,7 +306,7 @@ class YoutubeDataApiDownloader(BaseDownloader):
 
             # 区分网络错误和其他错误
             error_str = str(e).lower()
-            is_network_error = any(
+            is_network_error = isinstance(e, TimeoutError) or any(
                 keyword in error_str
                 for keyword in [
                     "ssl",

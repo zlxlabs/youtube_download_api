@@ -3,6 +3,7 @@
 import asyncio
 import json
 
+import aiosqlite
 import httpx
 import pytest
 
@@ -248,19 +249,48 @@ async def test_active_reuse_rejects_if_task_finishes_before_registration(webhook
 
 async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webhook_app, monkeypatch, tmp_path):
     client, db, files, _, _, outbound = webhook_app
+    active_video_id = "video000456"
     active = await client.post("/api/v1/tasks", json={
-        "video_url": "https://www.youtube.com/watch?v=video000456",
+        "video_url": f"https://www.youtube.com/watch?v={active_video_id}",
         "callback_url": CALLBACK_URL,
     })
     assert active.status_code == 201
     await db.get_or_create_video_resource(VIDEO_ID)
     transcript = tmp_path / "captions.json"
     transcript.write_bytes(b"[]")
-    await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
+    stored = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
 
     cache_inserted = asyncio.Event()
+    conflict_waiting_for_lock = asyncio.Event()
     release_cache = asyncio.Event()
+    cache_committed = asyncio.Event()
+    connection = db._connection
+    assert connection is not None
+    execute_sql, commit, rollback = connection.execute, connection.commit, connection.rollback
     execute = db.execute
+    original_acquire = db._write_lock.acquire
+    premature_sql = []
+    premature_rollbacks = []
+
+    async def observe_statement(sql, params=()):
+        if active_video_id in params and not cache_committed.is_set():
+            premature_sql.append(sql)
+        return await execute_sql(sql, params)
+
+    async def observe_commit():
+        await commit()
+        cache_committed.set()
+
+    async def observe_rollback():
+        if cache_inserted.is_set() and not cache_committed.is_set():
+            premature_rollbacks.append(asyncio.current_task())
+        await rollback()
+
+    async def observe_lock_acquire():
+        if (cache_inserted.is_set() and not cache_committed.is_set()
+                and asyncio.current_task() is not db._transaction_owner):
+            conflict_waiting_for_lock.set()
+        return await original_acquire()
 
     async def pause_after_cache_insert(sql, params=()):
         cursor = await execute(sql, params)
@@ -269,18 +299,30 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
             await release_cache.wait()
         return cursor
 
+    monkeypatch.setattr(connection, "execute", observe_statement)
+    monkeypatch.setattr(connection, "commit", observe_commit)
+    monkeypatch.setattr(connection, "rollback", observe_rollback)
     monkeypatch.setattr(db, "execute", pause_after_cache_insert)
+    monkeypatch.setattr(db._write_lock, "acquire", observe_lock_acquire)
     async with asyncio.timeout(5), asyncio.TaskGroup() as requests:
         cached_request = requests.create_task(client.post("/api/v1/tasks", json={
             "video_url": VIDEO_URL, "include_audio": False, "callback_url": CALLBACK_URL,
+            "callback_secret": CALLBACK_SECRET,
         }))
         await cache_inserted.wait()
-        conflict = await client.post("/api/v1/tasks", json={
+        conflict_request = requests.create_task(client.post("/api/v1/tasks", json={
             "video_url": active.json()["video_url"], "callback_url": f"{CALLBACK_URL}-other",
-        })
+        }))
+        await conflict_waiting_for_lock.wait()
+        assert db._write_lock.locked()
+        assert connection.in_transaction and not cache_committed.is_set()
+        assert not conflict_request.done()
+        assert not premature_sql and not premature_rollbacks
         release_cache.set()
 
-    assert conflict.status_code == 409
+    assert cache_committed.is_set()
+    assert not premature_sql and not premature_rollbacks
+    assert conflict_request.result().status_code == 409
     cached = cached_request.result()
     assert cached.status_code == 201
     assert cached.json()["cache_hit"] is True
@@ -289,6 +331,18 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
     task = await db.get_task(task_id)
     assert task is not None
     assert (task.callback_status, task.callback_attempts) == (CallbackStatus.SUCCESS, 1)
+    async with aiosqlite.connect(db.db_path) as observer:
+        async with observer.execute(
+            """
+            SELECT status, transcript_file_id, callback_url, callback_secret,
+                   callback_status, callback_attempts
+            FROM tasks WHERE id = ?
+            """,
+            (task_id,),
+        ) as cursor:
+            assert await cursor.fetchone() == (
+                "completed", stored.id, CALLBACK_URL, CALLBACK_SECRET, "success", 1,
+            )
     (delivery,) = outbound
     assert (delivery.method, str(delivery.url), delivery.headers["x-task-id"]) == ("POST", CALLBACK_URL, task_id)
     payload = json.loads(delivery.content)

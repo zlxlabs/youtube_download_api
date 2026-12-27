@@ -1470,6 +1470,23 @@ class TestDownloaderAttribution:
         assert result.audio_downloader == "cdp"
         assert result.transcript_downloader == "ytdlp"
 
+    async def test_partial_completion_is_committed_and_read_back(self, test_db: Database):
+        task = make_task(video_id="vid_partial", task_id="partial")
+        await test_db.create_task(task)
+        details = '[{"downloader":"cdp","error_code":"DOWNLOAD_FAILED"}]'
+
+        async with test_db.transaction():
+            await test_db.update_task_completed(task.id, partial_success=True, failure_details=details)
+
+        async with aiosqlite.connect(test_db.db_path) as observer:
+            async with observer.execute(
+                "SELECT partial_success, failure_details FROM tasks WHERE id = ?", (task.id,)
+            ) as cursor:
+                assert await cursor.fetchone() == (1, details)
+        result = await test_db.get_task(task.id)
+        assert result is not None and result.status == TaskStatus.COMPLETED
+        assert result.partial_success is True and result.failure_details == details
+
     async def test_update_task_completed_attribution_defaults_to_none(
         self, test_db: Database
     ):
