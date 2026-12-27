@@ -9,8 +9,6 @@ services:
       - "${HOST_PORT:-8000}:8000"
     volumes:
       - ./data:/app/data
-    environment:
-      - TZ=Asia/Shanghai
     env_file:
       - ../.env
       - path: ../ops.env
@@ -39,4 +37,4 @@ services:
     container_name: pot-provider
     restart: unless-stopped
     ports:
-      - "${POT_PORT:-4416}:4416"
+      - "127.0.0.1:${POT_PORT:-4416}:4416"

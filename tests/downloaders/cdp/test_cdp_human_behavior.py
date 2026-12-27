@@ -31,8 +31,6 @@ def settings():
         cdp_watch_duration_max=10,  # 最小允许值
         cdp_page_alive_min=10,      # 最小允许值
         cdp_page_alive_max=20,      # 最小允许值
-        cdp_scroll_probability=0.8,
-        cdp_pause_probability=0.2,
     )
 
 

@@ -112,6 +112,36 @@ async def test_cdp_notification_methods_send_markdown(notification_service, mock
     assert "恢复" in mock_notifier.send_markdown.call_args.kwargs["content"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_proxy,https_proxy,debug", [
+    ("http://startup-user:startup-password@proxy.invalid:8080", "https://proxy.invalid:8443", False),
+    ("http://proxy.invalid:8080", "https://startup-user:startup-password@proxy.invalid:8443", True),
+    ("http://[startup-user:startup-password@invalid", "", False),
+    ("", "", False),
+])
+async def test_startup_payload_reports_proxy_status_without_credentials(
+    notification_service, mock_notifier, monkeypatch, http_proxy, https_proxy, debug,
+):
+    tikhub_key = "test-tikhub-startup-secret"
+    monkeypatch.setattr(notification_service, "settings", _make_settings(
+        _env_file=None, debug=debug, http_proxy=http_proxy, https_proxy=https_proxy,
+        tikhub_api_key=tikhub_key,
+    ))
+    monkeypatch.setattr(notification_service, "_get_local_ip", lambda: "127.0.0.1")
+
+    await notification_service.notify_startup(version="1.0.0")
+
+    mock_notifier.send_markdown.assert_called_once()
+    content = mock_notifier.send_markdown.call_args.kwargs["content"]
+    for label, url in (("HTTP", http_proxy), ("HTTPS", https_proxy)):
+        assert f"**{label} 代理**: " + ("已配置" if url else "未配置") in content
+        if url:
+            assert url not in content
+    assert "TikHub API" in content
+    for secret in ("startup-user", "startup-password", tikhub_key[:8], tikhub_key):
+        assert secret not in content
+
+
 class TestNotifyCompleted:
     """Tests for task completion notifications."""
 
