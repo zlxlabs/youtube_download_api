@@ -58,7 +58,7 @@ async def test_concurrent_metadata_execution_has_private_http_and_caches(
         assert {video_id for video_id, _, _ in requests} == set(video_ids)
         (_, _, first_http), (_, _, second_http) = requests
         assert first_http is not second_http
-        assert set(closed) == {first_http, second_http}
+        assert closed.count(first_http) == closed.count(second_http) == 1
         for _, key, http in requests:
             default_timeout = socket.getdefaulttimeout()
             assert key == test_settings.youtube_data_api_key

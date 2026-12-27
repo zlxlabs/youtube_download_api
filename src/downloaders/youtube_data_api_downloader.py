@@ -201,7 +201,8 @@ class YoutubeDataApiDownloader(BaseDownloader):
                 # The API key is encoded in the request URI. Reuse discovery, not its
                 # transport; build_http preserves Google's default timeout and redirects.
                 with closing(build_http()) as http:
-                    return request.execute(http=http)
+                    payload: dict = request.execute(http=http)
+                    return payload
 
             response = await asyncio.to_thread(execute_request)
 

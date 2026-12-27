@@ -289,7 +289,8 @@ class ManualUploadService:
             try:
                 async with self.db.transaction():
                     video_resource = await self.db.get_or_create_video_resource(video_id)
-                    merged_metadata = self._merge_metadata(video_resource.video_info, manual_metadata)
+                    auto_metadata = video_resource.video_info
+                    merged_metadata = self._merge_metadata(auto_metadata, manual_metadata)
                     if manual_metadata and self._has_metadata(merged_metadata):
                         await self.db.update_video_resource(video_id, video_info=merged_metadata)
                     file_record = await self.file_service.create_file_record(
