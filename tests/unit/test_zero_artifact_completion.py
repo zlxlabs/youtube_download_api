@@ -124,7 +124,7 @@ async def test_empty_mixed_result_from_403_stops_fallback(tmp_path: Path) -> Non
 @pytest.mark.asyncio
 async def test_worker_rejects_audio_task_with_no_file_ids(test_settings, test_db) -> None:
     task_service = MagicMock()
-    task_service.get_next_task = AsyncMock()
+    task_service.dequeue_task = AsyncMock()
     task_service.task_queue = MagicMock()
     task_service.task_queue.put = AsyncMock()
     worker = DownloadWorker(
@@ -140,7 +140,7 @@ async def test_worker_rejects_audio_task_with_no_file_ids(test_settings, test_db
     )
     await test_db.create_task(task)
     worker._running = True
-    worker.task_service.get_next_task = AsyncMock(return_value=task)
+    worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
     worker._check_ip_ban_and_decide = AsyncMock(return_value=None)
     worker._execute_task = AsyncMock(return_value={
         "audio_file_id": None, "transcript_file_id": None,

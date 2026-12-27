@@ -63,7 +63,7 @@ async def test_two_argument_set_services_clears_callback_service(webhook_app, mo
     await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
     request = {"video_url": VIDEO_URL, "include_audio": False}
     cached = await client.post("/api/v1/tasks", json=request)
-    assert cached.status_code == 201
+    assert cached.status_code == 200
     assert cached.json()["cache_hit"] is True
 
     errors = []
@@ -132,7 +132,7 @@ async def test_active_reuse_registers_and_delivers_without_overwriting(webhook_a
 
     for _ in range(2):
         reused = await client.post("/api/v1/tasks", json=request)
-        assert reused.status_code == 201
+        assert reused.status_code == 200
         assert reused.json()["task_id"] == task_id
     conflict = await client.post("/api/v1/tasks", json={**request, conflicting_field: f"{request[conflicting_field]}-other"})
     assert conflict.status_code == 409
@@ -182,10 +182,13 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
     await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
 
     cache_inserted = asyncio.Event()
+    conflict_started = asyncio.Event()
     release_cache = asyncio.Event()
     execute = db.execute
 
     async def pause_after_cache_insert(sql, params=()):
+        if "video000456" in params:
+            conflict_started.set()
         cursor = await execute(sql, params)
         if sql.lstrip().startswith("INSERT INTO tasks"):
             cache_inserted.set()
@@ -198,12 +201,13 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
             "video_url": VIDEO_URL, "include_audio": False, "callback_url": CALLBACK_URL,
         }))
         await cache_inserted.wait()
-        conflict = await client.post("/api/v1/tasks", json={
+        conflict_request = requests.create_task(client.post("/api/v1/tasks", json={
             "video_url": active.json()["video_url"], "callback_url": f"{CALLBACK_URL}-other",
-        })
+        }))
+        await conflict_started.wait()
         release_cache.set()
 
-    assert conflict.status_code == 409
+    assert conflict_request.result().status_code == 409
     cached = cached_request.result()
     assert cached.status_code == 201
     assert cached.json()["cache_hit"] is True

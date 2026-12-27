@@ -5,6 +5,7 @@ Provides async database operations using aiosqlite.
 Architecture: Video -> Files <- Task (video owns files, tasks reference files)
 """
 
+import asyncio
 import json
 import sqlite3
 from contextlib import asynccontextmanager
@@ -113,6 +114,8 @@ class Database:
         self.db_path = db_path
         self.data_dir = data_dir or (db_path.parent if str(db_path) != ":memory:" else None)
         self._connection: Optional[aiosqlite.Connection] = None
+        self._write_lock = asyncio.Lock()
+        self._transaction_owner: asyncio.Task | None = None
 
     async def connect(self) -> None:
         """Establish database connection and create tables."""
@@ -122,6 +125,7 @@ class Database:
         self._connection = await aiosqlite.connect(
             self.db_path,
             detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
+            isolation_level=None,
         )
         self._connection.row_factory = aiosqlite.Row
 
@@ -143,15 +147,28 @@ class Database:
         Yields:
             Database connection with transaction support.
         """
-        if not self._connection:
+        connection = self._connection
+        if connection is None:
             raise RuntimeError("Database not connected")
 
-        try:
-            yield self._connection
-            await self._connection.commit()
-        except Exception:
-            await self._connection.rollback()
-            raise
+        owner = asyncio.current_task()
+        if owner is self._transaction_owner and owner is not None:
+            # Composed writes (e.g. upload + file registration) commit only at the outer boundary.
+            yield connection
+            return
+
+        async with self._write_lock:
+            self._transaction_owner = owner
+            try:
+                # aiosqlite may execute BEGIN even if the caller is cancelled while awaiting it.
+                await connection.execute("BEGIN IMMEDIATE")
+                yield connection
+                await connection.commit()
+            except BaseException:
+                await connection.rollback()
+                raise
+            finally:
+                self._transaction_owner = None
 
     async def execute(self, sql: str, params: tuple = ()) -> aiosqlite.Cursor:
         """
@@ -164,9 +181,14 @@ class Database:
         Returns:
             Cursor for the executed query.
         """
-        if not self._connection:
+        connection = self._connection
+        if connection is None:
             raise RuntimeError("Database not connected")
-        return await self._connection.execute(sql, params)
+        if self._transaction_owner is not None and asyncio.current_task() is self._transaction_owner:
+            return await connection.execute(sql, params)
+        # Do not run another coroutine's statement on the owner's connection mid-transaction.
+        async with self._write_lock:
+            return await connection.execute(sql, params)
 
     async def _run_migrations(self) -> None:
         """Run database migrations for schema updates."""
@@ -1253,26 +1275,18 @@ class Database:
                 logger.warning(f"Reset {count} downloading tasks to pending")
             return count
 
-    async def get_queue_position(self, task_id: str) -> int:
-        """
-        Get task position in queue.
-
-        Args:
-            task_id: Task UUID.
-
-        Returns:
-            Position in queue (1-based), 0 if not in queue.
-        """
-        cursor = await self.execute(
-            """
-            SELECT COUNT(*) + 1 FROM tasks
-            WHERE status = 'pending'
-            AND created_at < (SELECT created_at FROM tasks WHERE id = ?)
-            """,
-            (task_id,),
-        )
-        row = await cursor.fetchone()
-        return row[0] if row else 0
+    async def transition_pending_task(self, task_id: str, status: TaskStatus) -> bool:
+        """Claim or cancel a pending row; only the winning writer may act on it."""
+        async with self.transaction():
+            cursor = await self.execute(
+                """
+                UPDATE tasks SET status = ?,
+                    started_at = CASE WHEN ? = 'downloading' THEN ? ELSE started_at END
+                WHERE id = ? AND status = 'pending'
+                """,
+                (status.value, status.value, datetime.now(timezone.utc), task_id),
+            )
+            return cursor.rowcount == 1
 
     # ==================== Callback Operations ====================
 

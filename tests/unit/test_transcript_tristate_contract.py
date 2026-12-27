@@ -52,8 +52,7 @@ def _worker(settings: Settings) -> DownloadWorker:
     db = AsyncMock()
     db.increment_retry_count = AsyncMock(return_value=1)
     task_service = MagicMock()
-    task_service.task_queue = MagicMock()
-    task_service.task_queue.put = AsyncMock()
+    task_service.requeue_task = AsyncMock()
     file_service = MagicMock()
     file_service.get_all_files_for_video = AsyncMock(
         return_value={"audio": None, "transcript": None}
@@ -180,7 +179,7 @@ async def test_subtitle_429_e2e_no_fallback_no_false_cache_no_ban_downgrade(
     await worker.ip_ban_breaker.trigger_full_ban(reason="seed")
     worker.ip_ban_breaker.banned_at -= timedelta(seconds=120)
     task = _task(False, True)
-    worker.task_service.get_next_task = AsyncMock(return_value=task)
+    worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
     worker.db.get_task = AsyncMock(return_value=task)
     worker.downloader_manager.download_with_fallback = AsyncMock(
         side_effect=DownloaderError(
@@ -219,7 +218,7 @@ async def test_rate_limited_retry_does_not_block_on_sleep(test_settings: Setting
     ):
         await worker._handle_download_error(_task(False, True), error)
     mock_sleep.assert_not_called()
-    worker.task_service.task_queue.put.assert_not_called()
+    worker.task_service.requeue_task.assert_not_called()
     mock_later.assert_called_once()
     assert mock_later.call_args[0][0] >= 600
 

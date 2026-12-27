@@ -8,7 +8,7 @@ import asyncio
 from typing import Annotated, Optional
 
 import aiosqlite
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse
 
 from src.api.deps import ApiKeyDep
@@ -77,7 +77,8 @@ FileServiceDep = Annotated[FileService, Depends(get_file_service)]
     response_model=CreateTaskResponse,
     status_code=status.HTTP_201_CREATED,
     responses={
-        200: {"model": TaskResponse, "description": "Task already exists"},
+        200: {"model": CreateTaskResponse, "description": "Active task reused or resources served from cache without a new task"},
+        201: {"description": "Download task or completed cache-hit task created"},
         400: {"model": ErrorResponse, "description": "Invalid request"},
         401: {"model": ErrorResponse, "description": "Unauthorized"},
         403: {"model": ErrorResponse, "description": "Forbidden"},
@@ -103,6 +104,7 @@ async def create_task(
     _: ApiKeyDep,
     task_service: TaskServiceDep,
     background_tasks: BackgroundTasks,
+    http_response: Response,
 ) -> TaskResponse:
     """
     Create a new download task.
@@ -111,17 +113,13 @@ async def create_task(
     returns the existing task with a message.
     """
     try:
-        response = await task_service.create_task(request)
+        response, created = await task_service.create_task_with_outcome(request)
+        if not created:
+            http_response.status_code = status.HTTP_200_OK
         if response.cache_hit and response.task_id is not None:
             if _callback_service is None:
                 raise RuntimeError("Callback service not initialized")
             background_tasks.add_task(_callback_service.send_cached_callback, response.task_id)
-
-        # If task already existed, return 200 instead of 201
-        if response.message == "Task already exists":
-            # Note: FastAPI doesn't easily support dynamic status codes,
-            # but the response will indicate it's an existing task
-            pass
 
         logger.info(f"Task created/found: {response.task_id}")
         return response

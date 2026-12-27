@@ -168,7 +168,7 @@ async def _run_task(stack, worker, include_audio, include_transcript, task_id):
         priority=TaskPriority.NORMAL, created_at=datetime.now(timezone.utc), retry_count=0,
     )
     await stack.db.create_task(task)
-    worker.task_service.get_next_task = AsyncMock(return_value=task)
+    worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
     worker._running = True
     with patch("src.core.worker.asyncio.sleep", new_callable=AsyncMock):
         await worker._process_next_task()

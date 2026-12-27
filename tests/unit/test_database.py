@@ -973,15 +973,19 @@ class TestTaskQueries:
         task_ids = {t.id for t in tasks}
         assert "list_d1" in task_ids
 
-    async def test_get_queue_position(self, test_db: Database):
-        """Get task queue position."""
+    async def test_restored_task_queue_position(self, test_db: Database, test_settings):
+        """The oldest restored task is first in the in-memory queue."""
+        from src.services.file_service import FileService
+        from src.services.task_service import TaskService
+
         for i in range(3):
             task = make_task(video_id=f"vid_qpos_{i}", task_id=f"qpos_{i}")
             await test_db.create_task(task)
 
-        # First task should be position 1
-        pos = await test_db.get_queue_position("qpos_0")
-        assert pos == 1
+        service = TaskService(test_db, test_settings, FileService(test_db, test_settings))
+        assert await service.restore_pending_tasks() == 3
+        first = await service.get_task("qpos_0")
+        assert first is not None and first.position == 1
 
     async def test_reset_downloading_tasks(self, test_db: Database):
         """Reset downloading tasks to pending."""

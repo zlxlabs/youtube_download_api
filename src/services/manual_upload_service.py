@@ -6,7 +6,6 @@
 
 import tempfile
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -14,7 +13,7 @@ from fastapi import UploadFile
 
 from src.config import Settings
 from src.db.database import Database
-from src.db.models import FileType, VideoInfo, VideoResource
+from src.db.models import FileType, VideoInfo
 from src.downloaders.manager import DownloaderManager
 from src.services.file_service import AssetAlreadyExistsError, FileService
 from src.services.transcode_service import TranscodeError, TranscodeService
@@ -218,69 +217,16 @@ class ManualUploadService:
             )
 
         video_resource = await self.db.get_video_resource(video_id)
-        auto_metadata = None
-
-        if video_resource:
-            logger.debug(
-                f"[ManualUpload] Found existing video_resource for {video_id}, "
-                f"has_video_info={video_resource.video_info is not None}"
-            )
-            if video_resource.video_info:
-                logger.info(
-                    f"[ManualUpload] Using cached metadata from database for {video_id}"
-                )
-                auto_metadata = video_resource.video_info
-            else:
-                logger.debug(
-                    f"[ManualUpload] video_resource exists but video_info is None, "
-                    "will fetch from API"
-                )
-                # 使用 DownloaderManager 获取元数据（支持数据库缓存）
-                metadata_dict = await self.downloader_manager.get_metadata(
-                    video_url, video_id
-                )
-                auto_metadata = self._dict_to_video_info(metadata_dict) if metadata_dict else None
-
-                # 重新获取 video_resource，因为 get_metadata 可能已经更新了它
-                video_resource = await self.db.get_video_resource(video_id)
-        else:
-            logger.info(
-                f"[ManualUpload] No existing video_resource found, "
-                f"fetching metadata from API for {video_id}"
-            )
-            # 使用 DownloaderManager 获取元数据（支持数据库缓存）
-            metadata_dict = await self.downloader_manager.get_metadata(
-                video_url, video_id
-            )
-            auto_metadata = self._dict_to_video_info(metadata_dict) if metadata_dict else None
-
-            # 重新获取 video_resource，因为 get_metadata 可能已经创建了它
-            video_resource = await self.db.get_video_resource(video_id)
-
-        merged_metadata = self._merge_metadata(
-            auto_metadata, manual_metadata
-        )
-
-        if self._has_metadata(merged_metadata):
-            if not video_resource:
-                logger.info(
-                    f"[ManualUpload] Creating video resource with metadata for {video_id}"
-                )
-                video_resource = VideoResource(
-                    video_id=video_id,
-                    video_info=merged_metadata,
-                    created_at=datetime.now(timezone.utc),
-                    updated_at=datetime.now(timezone.utc),
-                )
-                await self.db.create_video_resource(video_resource)
-            elif video_resource.video_info is None or manual_metadata:
-                logger.info(
-                    f"[ManualUpload] Updating video resource metadata for {video_id}"
-                )
-                await self.db.update_video_resource(
-                    video_id=video_id,
-                    video_info=merged_metadata,
-                )
+        if not video_resource or video_resource.video_info is None:
+            metadata = await self.downloader_manager.get_metadata(video_url, video_id)
+            if metadata:
+                auto_metadata = self._dict_to_video_info(metadata)
+                if self._has_metadata(auto_metadata):
+                    # Trusted metadata is useful even when the upload later fails.
+                    async with self.db.transaction():
+                        video_resource = await self.db.get_or_create_video_resource(video_id)
+                        if video_resource.video_info is None:
+                            await self.db.update_video_resource(video_id, video_info=auto_metadata)
 
         temp_dir = Path(tempfile.mkdtemp(prefix="manual_upload_"))
         try:
@@ -340,27 +286,21 @@ class ManualUploadService:
             except TranscodeError as e:
                 raise ManualUploadError(str(e)) from e
 
-            if not video_resource:
-                logger.info(f"[ManualUpload] Creating video resource for {video_id}")
-                video_resource = VideoResource(
-                    video_id=video_id,
-                    video_info=merged_metadata,
-                    created_at=datetime.now(timezone.utc),
-                    updated_at=datetime.now(timezone.utc),
-                )
-                await self.db.create_video_resource(video_resource)
-
-            logger.info(f"[ManualUpload] Creating file record")
             try:
-                file_record = await self.file_service.create_file_record(
-                    video_id=video_id,
-                    file_type=FileType.AUDIO,
-                    source_path=m4a_path,
-                    quality=str(self.settings.audio_quality),
-                    video_title=merged_metadata.title if merged_metadata else None,
-                    upload_source="manual",
-                    original_format=original_format,
-                )
+                async with self.db.transaction():
+                    video_resource = await self.db.get_or_create_video_resource(video_id)
+                    merged_metadata = self._merge_metadata(video_resource.video_info, manual_metadata)
+                    if manual_metadata and self._has_metadata(merged_metadata):
+                        await self.db.update_video_resource(video_id, video_info=merged_metadata)
+                    file_record = await self.file_service.create_file_record(
+                        video_id=video_id,
+                        file_type=FileType.AUDIO,
+                        source_path=m4a_path,
+                        quality=str(self.settings.audio_quality),
+                        video_title=merged_metadata.title,
+                        upload_source="manual",
+                        original_format=original_format,
+                    )
             except AssetAlreadyExistsError as error:
                 raise AudioAlreadyExistsError(video_id, error.existing.upload_source) from error
 

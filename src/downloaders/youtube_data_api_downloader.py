@@ -6,11 +6,13 @@ YouTube Data API v3 下载器实现。
 
 import asyncio
 import re
+from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from googleapiclient.http import build_http
 
 from src.config import Settings
 from src.db.models import ErrorCode
@@ -195,7 +197,13 @@ class YoutubeDataApiDownloader(BaseDownloader):
             # 拖慢所有并发请求（不只是本次调用）。因此把 execute() 丢进线程池执行，
             # 让协程在等待期间把控制权还给事件循环。异常（HttpError/其他）会经由
             # asyncio.to_thread 原样透传，不影响下面的 except 分支。
-            response = await asyncio.to_thread(request.execute)
+            def execute_request() -> dict:
+                # The API key is encoded in the request URI. Reuse discovery, not its
+                # transport; build_http preserves Google's default timeout and redirects.
+                with closing(build_http()) as http:
+                    return request.execute(http=http)
+
+            response = await asyncio.to_thread(execute_request)
 
             # 检查是否找到视频
             if not response.get("items"):

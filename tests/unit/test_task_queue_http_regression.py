@@ -1,0 +1,164 @@
+"""Queue order, claim/cancel arbitration and HTTP create semantics on real SQLite."""
+
+import asyncio
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from src.api import routes
+from src.api.schemas import CreateTaskRequest
+from src.config import get_settings
+from src.core.ip_ban_models import IPBanLevel
+from src.core.worker import DownloadWorker
+from src.db.models import CallbackStatus, FileType, RETRY_QUEUE_PRIORITY, Task, TaskStatus
+from src.services import task_service
+from src.services.callback_service import CallbackService
+from src.services.task_service import TaskService
+
+
+@pytest.fixture
+async def queue_app(test_db, test_settings, file_service, monkeypatch):
+    tasks = TaskService(test_db, test_settings, file_service)
+    callbacks = CallbackService(test_db, file_service)
+    receiver = AsyncMock()
+    monkeypatch.setattr(callbacks, "_send_request", receiver)
+    monkeypatch.setattr(routes, "_callback_service", callbacks)
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides.update({get_settings: lambda: test_settings, routes.get_task_service: lambda: tasks})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+        headers={"X-API-Key": test_settings.api_key},
+    ) as client:
+        yield client, tasks, callbacks, receiver
+
+
+def request(video_number, **options):
+    return {"video_url": f"https://www.youtube.com/watch?v=video{video_number:06d}", **options}
+
+
+async def test_http_queue_position_matches_priority_and_fifo(queue_app, monkeypatch):
+    client, tasks, callbacks, _ = queue_app
+    # Reverse lexical task IDs so UUID tie-breaking deterministically fails.
+    ids = iter(("z-first", "a-second", "caption", "urgent", "retry"))
+    monkeypatch.setattr(task_service, "uuid4", lambda: next(ids))
+    for body in (request(1), request(2), request(3, include_audio=False), request(4, priority="urgent")):
+        assert (await client.post("/api/v1/tasks", json=body)).status_code == 201
+
+    await tasks.db.get_or_create_video_resource("video000005")
+    await tasks.db.create_task(Task(
+        id="retry", video_id="video000005", video_url=request(5)["video_url"], retry_count=1,
+    ))
+    pending_retry = (await client.get("/api/v1/tasks/retry")).json()
+    assert (pending_retry["position"], pending_retry["estimated_wait"]) == (None, None)
+    assert await tasks.get_task("missing") is None
+    assert (await client.get("/api/v1/tasks/missing")).status_code == 404
+
+    worker = DownloadWorker(tasks.db, tasks.settings, tasks, tasks.file_service, callbacks, Mock(),
+                            downloader_manager=Mock())
+    unbanned = (await client.get("/api/v1/tasks/urgent")).json()
+    assert unbanned["estimated_wait"] is not None
+    await worker.ip_ban_breaker.trigger_full_ban(reason="test")
+    await tasks.requeue_task("retry", RETRY_QUEUE_PRIORITY)
+    ordered = ["urgent", "caption", "z-first", "a-second", "retry"]
+    for rank, task_id in enumerate(ordered, 1):
+        body = (await client.get(f"/api/v1/tasks/{task_id}")).json()
+        assert (body["position"], body["estimated_wait"]) == (rank, None)
+    assert [(await tasks.get_next_task()).id for _ in ordered] == ordered
+
+
+async def test_http_create_status_reflects_new_persisted_row(queue_app, tmp_path):
+    client, tasks, _, receiver = queue_app
+    body = request(1, include_transcript=False)
+    created = await client.post("/api/v1/tasks", json=body)
+    reused = await client.post("/api/v1/tasks", json=body)
+    assert (created.status_code, reused.status_code) == (201, 200)
+    task_id = created.json()["task_id"]
+    assert reused.json()["task_id"] == task_id
+    assert (await tasks.db.get_task(task_id)).status == TaskStatus.PENDING
+
+    audio = tmp_path / "audio.m4a"
+    audio.write_bytes(b"audio")
+    await tasks.file_service.create_file_record("video000001", FileType.AUDIO, audio, quality="128")
+    cached = await client.post("/api/v1/tasks", json=body)
+    callback_url = "https://receiver.example/webhook"
+    cached_callback = await client.post("/api/v1/tasks", json={**body, "callback_url": callback_url})
+    assert (cached.status_code, cached_callback.status_code) == (200, 201)
+    assert cached.json()["task_id"] is None
+    callback_id = cached_callback.json()["task_id"]
+    task = await tasks.db.get_task(callback_id)
+    assert task.status == TaskStatus.COMPLETED and task.callback_status == CallbackStatus.SUCCESS
+    assert receiver.await_args.kwargs["task_id"] == callback_id
+    assert (await client.get(f"/api/v1/tasks/{callback_id}")).status_code == 200
+    assert tasks.task_queue.qsize() == 1
+    schema = (await client.get("/openapi.json")).json()["paths"]["/api/v1/tasks"]["post"]["responses"]
+    for code in ("200", "201"):
+        assert schema[code]["content"]["application/json"]["schema"]["$ref"].endswith("/CreateTaskResponse")
+
+
+@pytest.mark.parametrize("claim_wins", [False, True])
+async def test_claim_and_cancel_arbitrate_before_spending_a_probe(queue_app, monkeypatch, claim_wins, tmp_path):
+    _, tasks, callbacks, receiver = queue_app
+    worker = DownloadWorker(tasks.db, tasks.settings, tasks, tasks.file_service, callbacks, AsyncMock(),
+                            downloader_manager=Mock())
+    await worker.ip_ban_breaker.restore_state(
+        level=IPBanLevel.AUDIO_BANNED, last_attempt_at=None, failed_attempts=0,
+        banned_at=datetime.now() - timedelta(seconds=tasks.settings.ip_ban_min_wait_before_retry + 60),
+    )
+    task = await tasks.create_task(CreateTaskRequest(**request(
+        1, include_transcript=False, callback_url="https://receiver.example/webhook",
+    )))
+    at_claim, release_claim = asyncio.Event(), asyncio.Event()
+    transition = tasks.db.transition_pending_task
+
+    async def gated_transition(task_id, status):
+        if status != TaskStatus.DOWNLOADING:
+            return await transition(task_id, status)
+        if claim_wins:
+            claimed = await transition(task_id, status)
+        at_claim.set()
+        await release_claim.wait()
+        return claimed if claim_wins else await transition(task_id, status)
+
+    async def download(claimed_task):
+        audio = tmp_path / "downloaded.m4a"
+        audio.write_bytes(b"audio")
+        record = await tasks.file_service.create_file_record(claimed_task.video_id, FileType.AUDIO, audio)
+        return {"audio_file_id": record.id, "transcript_file_id": None,
+                "reused_audio": False, "reused_transcript": False}
+
+    monkeypatch.setattr(tasks.db, "transition_pending_task", gated_transition)
+    execute = AsyncMock(side_effect=download)
+    monkeypatch.setattr(worker, "_execute_task", execute)
+    monkeypatch.setattr(worker, "_get_adaptive_wait_time", lambda task: 0)
+    worker._running = True
+    async with asyncio.timeout(8), asyncio.TaskGroup() as group:
+        group.create_task(worker._process_next_task())
+        await at_claim.wait()
+        assert worker.ip_ban_breaker.last_attempt_at is None
+        if claim_wins:
+            with pytest.raises(ValueError, match="downloading"):
+                await tasks.cancel_task(task.task_id)
+        else:
+            assert (await tasks.cancel_task(task.task_id)).status == TaskStatus.CANCELLED
+        release_claim.set()
+    await worker.stop()
+
+    stored = await tasks.db.get_task(task.task_id)
+    ban_state = await tasks.db.load_ip_ban_state()
+    if claim_wins:
+        assert stored.status == TaskStatus.COMPLETED
+        assert stored.started_at is not None
+        assert ban_state["last_attempt_at"] is not None
+        execute.assert_awaited_once()
+        receiver.assert_awaited_once()
+    else:
+        assert stored.status == TaskStatus.CANCELLED
+        assert ban_state["last_attempt_at"] is None
+        assert worker.ip_ban_breaker.should_allow_attempt("audio")[0] is True
+        execute.assert_not_awaited()
+        assert await callbacks.recover_pending_callbacks() == 0
+        receiver.assert_not_awaited()

@@ -226,7 +226,7 @@ class TestFetchMetadataDoesNotBlockEventLoop:
     ) -> None:
         slow_seconds = 0.3
 
-        def slow_execute():
+        def slow_execute(*, http):
             # 模拟慢 API：同步阻塞线程（这正是 google-api-python-client 的真实行为）
             time.sleep(slow_seconds)
             return {
@@ -269,7 +269,7 @@ class TestFetchMetadataDoesNotBlockEventLoop:
         """precheck 场景的真实约束：asyncio.wait_for 短超时必须能真正让调用方
         及时拿到 TimeoutError 返回，而不是被同步阻塞拖到 execute() 自然结束。"""
 
-        def slow_execute():
+        def slow_execute(*, http):
             time.sleep(0.3)
             return {"items": []}
 

@@ -38,9 +38,7 @@ def _make_task(
 def _make_worker() -> DownloadWorker:
     """Create a worker with mocked dependencies."""
     task_service = MagicMock()
-    # task_queue.put is async, so it needs AsyncMock
-    task_service.task_queue = MagicMock()
-    task_service.task_queue.put = AsyncMock()
+    task_service.requeue_task = AsyncMock()
 
     worker = DownloadWorker(
         db=AsyncMock(),
@@ -69,7 +67,7 @@ class TestGetExecutableTask:
         worker = _make_worker()
         task = _make_task("audio-1", include_audio=True)
 
-        worker.task_service.get_next_task = AsyncMock(return_value=task)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
         worker._check_ip_ban_and_decide = AsyncMock(return_value=None)
 
         result_task, result_decision = await worker._get_executable_task()
@@ -89,9 +87,9 @@ class TestGetExecutableTask:
 
         # First call returns audio task (should be skipped),
         # second call returns transcript task (should be returned)
-        worker.task_service.get_next_task = AsyncMock(
-            side_effect=[audio_task, transcript_task]
-        )
+        worker.task_service.dequeue_task = AsyncMock(side_effect=[
+            (audio_task, (0, 0, audio_task.id)), (transcript_task, (1, 1, transcript_task.id)),
+        ])
 
         delay_decision = ExecutionDecision(
             action="delay",
@@ -100,7 +98,7 @@ class TestGetExecutableTask:
         )
         # Audio task -> delay, transcript task -> None (execute)
         worker._check_ip_ban_and_decide = AsyncMock(
-            side_effect=[delay_decision, None]
+            side_effect=[delay_decision, None, None]
         )
 
         result_task, result_decision = await worker._get_executable_task()
@@ -109,7 +107,7 @@ class TestGetExecutableTask:
         assert result_decision is None
 
         # Audio task should be re-queued
-        worker.task_service.task_queue.put.assert_called_once()
+        worker.task_service.requeue_task.assert_awaited_once_with(audio_task.id, 0, 0)
 
     @pytest.mark.asyncio
     async def test_all_tasks_blocked_sleeps_and_returns_none(self):
@@ -121,9 +119,9 @@ class TestGetExecutableTask:
         audio_task1 = _make_task("audio-1", include_audio=True)
         audio_task2 = _make_task("audio-2", include_audio=True)
 
-        worker.task_service.get_next_task = AsyncMock(
-            side_effect=[audio_task1, audio_task2, None]
-        )
+        worker.task_service.dequeue_task = AsyncMock(side_effect=[
+            (audio_task1, (0, 0, audio_task1.id)), (audio_task2, (0, 1, audio_task2.id)), None,
+        ])
 
         delay_decision = ExecutionDecision(
             action="delay",
@@ -141,13 +139,13 @@ class TestGetExecutableTask:
         # Should sleep for min(remaining, 60) = 60
         mock_sleep.assert_called_once_with(60)
         # Both tasks should be re-queued
-        assert worker.task_service.task_queue.put.call_count == 2
+        assert worker.task_service.requeue_task.await_count == 2
 
     @pytest.mark.asyncio
     async def test_empty_queue_returns_none(self):
         """When queue is empty, should return None without sleeping."""
         worker = _make_worker()
-        worker.task_service.get_next_task = AsyncMock(return_value=None)
+        worker.task_service.dequeue_task = AsyncMock(return_value=None)
 
         result_task, result_decision = await worker._get_executable_task()
 
@@ -160,7 +158,7 @@ class TestGetExecutableTask:
         worker = _make_worker()
         task = _make_task("probe-1", include_audio=True)
 
-        worker.task_service.get_next_task = AsyncMock(return_value=task)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
 
         probe_decision = ExecutionDecision(
             action="execute",

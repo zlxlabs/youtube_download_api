@@ -39,7 +39,7 @@ from src.services.callback_service import CallbackService
 from src.services.file_service import FileService
 from src.services.metrics import MetricsCollector
 from src.services.notify import NotificationService
-from src.services.task_service import TaskService
+from src.services.task_service import QueueEntry, TaskService
 from src.utils.logger import logger
 
 # 全局熔断（FULLY_BANNED）下，音频/混合任务的最小等待时间相对字幕任务的倍数。
@@ -126,6 +126,7 @@ class DownloadWorker:
             max_retry_interval=settings.ip_ban_max_retry_interval,
             on_state_change=self._handle_ip_ban_state_change,
         )
+        self.task_service.ip_ban_breaker = self.ip_ban_breaker
 
         # 自适应间隔控制
         # interval_multiplier: 间隔倍数，限流时增大，连续成功时逐步恢复
@@ -514,56 +515,47 @@ class DownloadWorker:
         Returns:
             (task, decision) tuple. task=None if no executable task found.
         """
-        deferred_tasks: list[tuple[int, str]] = []
+        deferred_tasks: list[QueueEntry] = []
         max_attempts = 20  # 避免无限循环，最多扫描 20 个任务
 
         try:
             for _ in range(max_attempts):
-                task = await self.task_service.get_next_task()
-                if not task:
+                item = await self.task_service.dequeue_task()
+                if not item:
                     break
+                task, entry = item
 
-                # 检查 IP 熔断状态
-                decision = await self._check_ip_ban_and_decide(task)
-
+                decision = await self._check_ip_ban_and_decide(task, acquire_probe=False)
                 if decision and decision.action == "delay":
-                    # 任务被 IP 熔断阻止，重新入队并尝试下一个
-                    queue_priority = self._calculate_requeue_priority(task)
-                    deferred_tasks.append((queue_priority, task.id))
-                    logger.debug(
-                        f"Task {task.id} skipped due to IP ban "
-                        f"({decision.reason}), trying next task"
-                    )
+                    deferred_tasks.append(entry)
                     continue
 
-                # 找到可执行的任务
+                # A cancelled task must never spend the probe window.
+                if not await self.db.transition_pending_task(task.id, TaskStatus.DOWNLOADING):
+                    continue
+
+                decision = await self._check_ip_ban_and_decide(task)
+                if decision and decision.action == "delay":
+                    # Another attempt took the probe while the claim was being persisted.
+                    await self.db.update_task_status(task.id, TaskStatus.PENDING)
+                    deferred_tasks.append(entry)
+                    continue
+                task.status = TaskStatus.DOWNLOADING
                 return task, decision
-
-            # 队列中没有可执行的任务
-            if deferred_tasks:
-                ban_remaining = self.ip_ban_breaker.get_remaining_time()
-                sleep_time = min(ban_remaining, 60) if ban_remaining > 0 else 30
-                logger.info(
-                    f"All {len(deferred_tasks)} queued tasks blocked by IP ban, "
-                    f"sleeping {sleep_time}s (ban remaining: {ban_remaining}s)"
-                )
-                await asyncio.sleep(sleep_time)
-
-            return None, None
-
         finally:
-            # 将所有被跳过的任务放回队列
-            for priority, task_id in deferred_tasks:
-                await self.task_service.task_queue.put((priority, task_id))
+            for priority, sequence, task_id in deferred_tasks:
+                await self.task_service.requeue_task(task_id, priority, sequence)
 
-    def _calculate_requeue_priority(self, task: Task) -> int:
-        """计算重新入队的优先级（保持原始优先级）。"""
-        from src.db.models import calculate_queue_priority
-        return calculate_queue_priority(
-            user_priority=task.priority,
-            include_audio=task.include_audio,
-            include_transcript=task.include_transcript,
-        )
+        if deferred_tasks:
+            ban_remaining = self.ip_ban_breaker.get_remaining_time()
+            sleep_time = min(ban_remaining, 60) if ban_remaining > 0 else 30
+            logger.info(
+                f"All {len(deferred_tasks)} queued tasks blocked by IP ban, "
+                f"sleeping {sleep_time}s (ban remaining: {ban_remaining}s)"
+            )
+            await asyncio.sleep(sleep_time)
+
+        return None, None
 
     async def _process_next_task(self) -> None:
         """
@@ -601,8 +593,6 @@ class DownloadWorker:
         self.downloader_manager.reset_cancel_all()
 
         try:
-            await self.db.update_task_status(task.id, TaskStatus.DOWNLOADING)
-
             # Execute task (smart download - only what's needed, with timeout guard)
             try:
                 result = await asyncio.wait_for(
@@ -1093,8 +1083,9 @@ class DownloadWorker:
                 )
 
                 asyncio.get_running_loop().call_later(
-                    retry_delay, lambda tid=task.id: asyncio.create_task(  # type: ignore[misc]
-                        self.task_service.task_queue.put((RETRY_QUEUE_PRIORITY, tid))))
+                    retry_delay,
+                    lambda: asyncio.create_task(self.task_service.requeue_task(task.id, RETRY_QUEUE_PRIORITY)),
+                )
                 return
 
         await self.db.update_task_status(
@@ -1396,7 +1387,9 @@ class DownloadWorker:
         else:
             return "transcript_only"
 
-    async def _check_ip_ban_and_decide(self, task: Task) -> Optional[ExecutionDecision]:
+    async def _check_ip_ban_and_decide(
+        self, task: Task, *, acquire_probe: bool = True
+    ) -> Optional[ExecutionDecision]:
         """
         检查 IP 熔断状态并决定是否执行任务。
 
@@ -1421,7 +1414,10 @@ class DownloadWorker:
                 return None
 
             # 音频/混合任务，检查是否可以尝试
-            allowed, reason = await self.ip_ban_breaker.try_acquire_probe(task_type)
+            allowed, reason = (
+                await self.ip_ban_breaker.try_acquire_probe(task_type)
+                if acquire_probe else self.ip_ban_breaker.should_allow_attempt(task_type)
+            )
 
             if not allowed:
                 # 不允许，延迟任务
@@ -1432,11 +1428,12 @@ class DownloadWorker:
                     delay_seconds=remaining,
                 )
 
-            # 允许尝试（作为被动探测）
-            logger.info(
-                f"Task {task.id} [{task_type}] allowed as recovery probe "
-                f"after {self.ip_ban_breaker.get_time_since_ban() // 60} minutes"
-            )
+            # 仅实际占用名额时记录探测开始。
+            if acquire_probe:
+                logger.info(
+                    f"Task {task.id} [{task_type}] allowed as recovery probe "
+                    f"after {self.ip_ban_breaker.get_time_since_ban() // 60} minutes"
+                )
             return ExecutionDecision(
                 action="execute",
                 reason="Recovery probe allowed",
@@ -1456,8 +1453,9 @@ class DownloadWorker:
                 else base_min_wait * FULL_BAN_AUDIO_MIN_WAIT_MULTIPLIER
             )
 
-            allowed, reason = await self.ip_ban_breaker.try_acquire_probe(
-                task_type, min_wait_override=min_wait
+            allowed, reason = (
+                await self.ip_ban_breaker.try_acquire_probe(task_type, min_wait_override=min_wait)
+                if acquire_probe else self.ip_ban_breaker.should_allow_attempt(task_type, min_wait_override=min_wait)
             )
 
             if not allowed:
@@ -1481,11 +1479,8 @@ class DownloadWorker:
                     delay_seconds=delay_seconds,
                 )
 
-            # 允许尝试
-            logger.info(
-                f"Task {task.id} [{task_type}] allowed as recovery probe "
-                f"during full ban"
-            )
+            if acquire_probe:
+                logger.info(f"Task {task.id} [{task_type}] allowed as recovery probe during full ban")
             return ExecutionDecision(
                 action="execute",
                 reason="Full ban recovery probe allowed",
