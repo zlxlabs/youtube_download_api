@@ -72,25 +72,29 @@ async def test_http_queue_position_matches_priority_and_fifo(queue_app, monkeypa
         return body["position"], body["estimated_wait"]
 
     breaker = worker.ip_ban_breaker
+    base_wait = tasks.settings.ip_ban_min_wait_before_retry
     await breaker.trigger_audio_ban(reason="test")
-    # Audio tasks may all compete for one probe, so none of them has a rank.
-    for task_id in ("urgent", "z-first", "a-second"):
-        assert await queue_fields(task_id) == (None, None)
-    # The subtitle task ranks among tasks that can run; urgent audio ahead is not counted.
-    assert await queue_fields("caption") == (1, None)
     await tasks.db.create_task(Task(
         id="caption-2", video_id="video000006", video_url=request(6)["video_url"],
         include_audio=False, include_transcript=True, priority=TaskPriority.URGENT,
     ))
     await tasks.requeue_task("caption-2", 0)
-    assert await queue_fields("caption") == (2, None)
-    assert await queue_fields("caption-2") == (1, None)
+    # While a ban is active no pending task has a reliable rank, even subtitles.
+    for task_id in (*ordered, "caption-2"):
+        assert await queue_fields(task_id) == (None, None)
+    # Even with the probe window open every task still reports no rank.
+    await breaker.restore_state(
+        level=IPBanLevel.AUDIO_BANNED, last_attempt_at=None, failed_attempts=0,
+        banned_at=datetime.now() - timedelta(seconds=base_wait + 60),
+    )
+    assert breaker.should_allow_attempt("audio")[0] is True
+    for task_id in (*ordered, "caption-2"):
+        assert await queue_fields(task_id) == (None, None)
 
     await breaker.trigger_full_ban(reason="test")
     for task_id in (*ordered, "caption-2"):
         assert await queue_fields(task_id) == (None, None)
     # Even once the probe wait has elapsed, a full ban leaves no reliable rank.
-    base_wait = tasks.settings.ip_ban_min_wait_before_retry
     await breaker.restore_state(
         level=IPBanLevel.FULLY_BANNED, last_attempt_at=None, failed_attempts=0,
         banned_at=datetime.now() - timedelta(seconds=1.5 * base_wait),
@@ -351,3 +355,71 @@ async def test_cancel_while_reading_popped_task_does_not_lose_it(queue_app, monk
     # The popped entry went back before the cancellation propagated.
     async with asyncio.timeout(5):
         assert [(await tasks.get_next_task()).id for _ in created] == [task.task_id for task in created]
+
+
+async def test_cancel_during_dequeue_read_is_not_requeued(queue_app, monkeypatch):
+    _, tasks, _, _ = queue_app
+    first = await tasks.create_task(CreateTaskRequest(**request(1)))
+    second = await tasks.create_task(CreateTaskRequest(**request(2)))
+    reading = asyncio.Event()
+    get_task = tasks.db.get_task
+    calls = 0
+
+    async def gated_read(task_id):
+        nonlocal calls
+        if task_id == first.task_id and calls == 0:
+            calls += 1
+            reading.set()
+            await asyncio.Event().wait()
+        return await get_task(task_id)
+
+    monkeypatch.setattr(tasks.db, "get_task", gated_read)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        consumer = group.create_task(tasks.get_next_task())
+        await reading.wait()
+        assert (await tasks.cancel_task(first.task_id)).status == TaskStatus.CANCELLED
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+    monkeypatch.setattr(tasks.db, "get_task", get_task)
+
+    # The cancelled entry was popped from the heap and must not be put back.
+    assert [entry[2] for entry in tasks._task_queue._queue] == [second.task_id]
+
+
+async def test_cancel_during_worker_deferred_scan_is_not_requeued(queue_app, monkeypatch):
+    _, tasks, callbacks, _ = queue_app
+    worker = DownloadWorker(tasks.db, tasks.settings, tasks, tasks.file_service, callbacks, Mock(),
+                            downloader_manager=Mock())
+    first = await tasks.create_task(CreateTaskRequest(**request(1)))
+    second = await tasks.create_task(CreateTaskRequest(**request(2)))
+    await worker.ip_ban_breaker.trigger_audio_ban(reason="test")
+    scanned, release = asyncio.Event(), asyncio.Event()
+    decide = worker._check_ip_ban_and_decide
+    checked = 0
+
+    async def gated_decide(task, acquire_probe=True):
+        nonlocal checked
+        result = await decide(task, acquire_probe=acquire_probe)
+        checked += 1
+        if checked == 1:
+            scanned.set()
+            await release.wait()
+        return result
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(worker, "_check_ip_ban_and_decide", gated_decide)
+    proxy = SimpleNamespace(**{name: getattr(asyncio, name) for name in dir(asyncio) if not name.startswith("_")})
+    proxy.sleep = no_sleep
+    monkeypatch.setattr("src.core.worker.asyncio", proxy)
+    async with asyncio.timeout(5):
+        dispatch = asyncio.create_task(worker._get_executable_task())
+        await scanned.wait()
+        assert (await tasks.cancel_task(first.task_id)).status == TaskStatus.CANCELLED
+        release.set()
+        assert await dispatch == (None, None)
+
+    # The deferred cancelled entry was watched and is skipped when the batch returns.
+    assert [entry[2] for entry in tasks._task_queue._queue] == [second.task_id]

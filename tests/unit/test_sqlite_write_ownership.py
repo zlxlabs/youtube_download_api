@@ -222,6 +222,143 @@ async def test_only_typed_manual_fields_survive_later_automatic_refresh(
     await manager.close()
 
 
+async def test_zero_valued_manual_fields_survive_and_marking_is_replaced(test_db):
+    await test_db.get_or_create_video_resource(VIDEO)
+    await test_db.create_file(FileRecord(
+        "manual-audio", VIDEO, FileType.AUDIO, "manual.m4a", "manual.m4a",
+        upload_source="manual",
+    ))
+    await test_db.update_video_resource(
+        VIDEO, video_info=VideoInfo(title="Old", author="Kept"),
+        manual_fields=["author"],
+    )
+    await test_db.update_video_resource(
+        VIDEO,
+        video_info=VideoInfo(title="Manual", author="Kept", duration=0, view_count=0),
+        manual_fields=["duration", "title", "view_count", "duration", "not_a_field"],
+    )
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert stored["_manual_fields"] == ["duration", "title", "view_count"]
+
+    await test_db.update_video_resource(
+        VIDEO,
+        video_info=VideoInfo(
+            title="Net", author="Net author", duration=99, view_count=5, description="desc",
+        ),
+    )
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert (stored["title"], stored["author"]) == ("Manual", "Net author")
+    assert (stored["duration"], stored["view_count"]) == (0, 0)
+    assert stored["description"] == "desc"
+    assert stored["_manual_fields"] == ["duration", "title", "view_count"]
+
+
+async def test_legacy_manual_audio_freezes_only_existing_identity_fields(test_db):
+    await test_db.get_or_create_video_resource(VIDEO)
+    await test_db.update_video_resource(
+        VIDEO, video_info=VideoInfo(title="Legacy", author="", description="Old"),
+    )
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert "_manual_fields" not in stored
+    await test_db.create_file(FileRecord(
+        "manual-legacy", VIDEO, FileType.AUDIO, "manual.m4a", "manual.m4a",
+        upload_source="manual",
+    ))
+    await test_db.update_video_resource(
+        VIDEO, video_info=VideoInfo(title="Net", author="Channel", description="New"),
+    )
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert (stored["title"], stored["author"], stored["description"]) == (
+        "Legacy", "Channel", "New"
+    )
+    assert stored["_manual_fields"] == ["title"]
+
+
+async def test_manual_audio_without_previous_metadata_marks_empty_fields(test_db):
+    await test_db.get_or_create_video_resource(VIDEO)
+    await test_db.create_file(FileRecord(
+        "manual-audio", VIDEO, FileType.AUDIO, "manual.m4a", "manual.m4a",
+        upload_source="manual",
+    ))
+    await test_db.update_video_resource(VIDEO, video_info=VideoInfo(title="First"))
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert (stored["title"], stored["_manual_fields"]) == ("First", [])
+    await test_db.update_video_resource(
+        VIDEO, video_info=VideoInfo(title="Second", description="d")
+    )
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert (stored["title"], stored["description"], stored["_manual_fields"]) == (
+        "Second", "d", []
+    )
+
+
+async def test_delete_manual_audio_strips_marking_and_list_hides_it(test_db):
+    await test_db.get_or_create_video_resource(VIDEO)
+    await test_db.update_video_resource(
+        VIDEO, video_info=VideoInfo(title="Manual", author="Typed"),
+        manual_fields=["title"],
+    )
+    audio = FileRecord(
+        "manual-audio", VIDEO, FileType.AUDIO, "manual.m4a", "manual.m4a",
+        upload_source="manual",
+    )
+    transcript = FileRecord(
+        "auto-transcript", VIDEO, FileType.TRANSCRIPT, "t.srt", "t.srt",
+        upload_source="auto",
+    )
+    await test_db.create_file(audio)
+    await test_db.create_file(transcript)
+
+    resources, _ = await test_db.list_video_resources()
+    assert len(resources) == 1
+    assert "_manual_fields" not in resources[0]["video_info"]
+
+    await test_db.delete_file(transcript.id)
+    assert "_manual_fields" in json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+
+    await test_db.delete_file(audio.id)
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert "_manual_fields" not in stored
+    await test_db.update_video_resource(
+        VIDEO, video_info=VideoInfo(title="Net", author="Net author")
+    )
+    video = await test_db.get_video_resource(VIDEO)
+    assert (video.video_info.title, video.video_info.author) == ("Net", "Net author")
+
+
+async def test_manual_publish_with_cached_metadata_writes_explicit_empty_marking(
+    test_db, test_settings, file_service, monkeypatch
+):
+    await test_db.get_or_create_video_resource(VIDEO)
+    await test_db.update_video_resource(
+        VIDEO, video_info=VideoInfo(title="Cached", author="Channel")
+    )
+    monkeypatch.setattr(DownloaderManager, "_init_downloaders", lambda self: [])
+    manager = DownloaderManager(test_settings, test_db)
+    converter = Mock(
+        is_supported_format=Mock(return_value=True),
+        transcode_to_m4a=AsyncMock(side_effect=lambda *, input_file, output_dir, target_bitrate: (
+            _copy(input_file, output_dir)
+        )),
+    )
+    service = ManualUploadService(test_db, file_service, converter, manager, test_settings)
+    upload = UploadFile(io.BytesIO(b"audio"), filename="manual.mp4", size=5)
+    await service.handle_upload(f"https://www.youtube.com/watch?v={VIDEO}", upload, None)
+
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert stored["_manual_fields"] == []
+    await test_db.update_video_resource(
+        VIDEO, video_info=VideoInfo(title="Fresh", author="New Channel", duration=12)
+    )
+    video = await test_db.get_video_resource(VIDEO)
+    assert (video.video_info.title, video.video_info.author, video.video_info.duration) == (
+        "Fresh", "New Channel", 12
+    )
+    stored = json.loads((await _raw_info(test_db, VIDEO))["video_info"])
+    assert stored["_manual_fields"] == []
+    await manager.close()
+
+
 def _copy(input_file, output_dir):
     output = output_dir / "converted.m4a"
     output.write_bytes(input_file.read_bytes())

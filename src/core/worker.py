@@ -500,59 +500,60 @@ class DownloadWorker:
         claim_at: datetime | None = None
         decision: ExecutionDecision | None = None
 
-        try:
+        with self.task_service.track_scan_cancellations():
             try:
-                while item := await self.task_service.dequeue_task(wait=not deferred_tasks):
-                    candidate = item
-                    task, entry = item
+                try:
+                    while item := await self.task_service.dequeue_task(wait=not deferred_tasks):
+                        candidate = item
+                        task, entry = item
 
-                    decision = await self._check_ip_ban_and_decide(task, acquire_probe=False)
-                    if not decision or decision.action != "delay":
-                        # Claim before occupying the probe. Keep the exact claim key even
-                        # if cancellation interrupts the SQLite commit acknowledgement.
-                        claim_at = datetime.now(timezone.utc)
-                        if not await self.db.transition_pending_task(
-                            task.id, TaskStatus.DOWNLOADING, started_at=claim_at,
-                        ):
-                            candidate, claim_at = None, None
-                            continue
-
-                        self.downloader_manager.reset_cancel_all()
-                        decision = await self._check_ip_ban_and_decide(task)
+                        decision = await self._check_ip_ban_and_decide(task, acquire_probe=False)
                         if not decision or decision.action != "delay":
-                            break
+                            # Claim before occupying the probe. Keep the exact claim key even
+                            # if cancellation interrupts the SQLite commit acknowledgement.
+                            claim_at = datetime.now(timezone.utc)
+                            if not await self.db.transition_pending_task(
+                                task.id, TaskStatus.DOWNLOADING, started_at=claim_at,
+                            ):
+                                candidate, claim_at = None, None
+                                continue
 
+                            self.downloader_manager.reset_cancel_all()
+                            decision = await self._check_ip_ban_and_decide(task)
+                            if not decision or decision.action != "delay":
+                                break
+
+                            await self.db.release_task_claim(task.id, claim_at)
+
+                        deferred_tasks.append(entry)
+                        candidate, claim_at = None, None
+                finally:
+                    self.task_service.requeue_many_nowait(deferred_tasks)
+            except BaseException:
+                if candidate is not None:
+                    task, entry = candidate
+                    # Restore the heap entry first: nothing below can suspend before it.
+                    self.task_service.requeue_many_nowait([entry])
+                    if claim_at is not None:
                         await self.db.release_task_claim(task.id, claim_at)
+                raise
 
-                    deferred_tasks.append(entry)
-                    candidate, claim_at = None, None
-            finally:
-                self.task_service.requeue_many_nowait(deferred_tasks)
-        except BaseException:
             if candidate is not None:
-                task, entry = candidate
-                # Restore the heap entry first: nothing below can suspend before it.
-                self.task_service.requeue_many_nowait([entry])
-                if claim_at is not None:
-                    await self.db.release_task_claim(task.id, claim_at)
-            raise
+                task, _ = candidate
+                task.status = TaskStatus.DOWNLOADING
+                task.started_at = claim_at
+                return task, decision
 
-        if candidate is not None:
-            task, _ = candidate
-            task.status = TaskStatus.DOWNLOADING
-            task.started_at = claim_at
-            return task, decision
+            if deferred_tasks:
+                ban_remaining = self.ip_ban_breaker.get_remaining_time()
+                sleep_time = min(ban_remaining, 60) if ban_remaining > 0 else 30
+                logger.info(
+                    f"All {len(deferred_tasks)} queued tasks blocked by IP ban, "
+                    f"sleeping {sleep_time}s (ban remaining: {ban_remaining}s)"
+                )
+                await asyncio.sleep(sleep_time)
 
-        if deferred_tasks:
-            ban_remaining = self.ip_ban_breaker.get_remaining_time()
-            sleep_time = min(ban_remaining, 60) if ban_remaining > 0 else 30
-            logger.info(
-                f"All {len(deferred_tasks)} queued tasks blocked by IP ban, "
-                f"sleeping {sleep_time}s (ban remaining: {ban_remaining}s)"
-            )
-            await asyncio.sleep(sleep_time)
-
-        return None, None
+            return None, None
 
     async def _process_next_task(self) -> None:
         """

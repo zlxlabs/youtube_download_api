@@ -506,7 +506,7 @@ class Database:
         video_id: str,
         video_info: Optional[VideoInfo] = None,
         has_native_transcript: Optional[bool] = None,
-        manual_fields: Sequence[str] = (),
+        manual_fields: Optional[Sequence[str]] = None,
     ) -> None:
         """
         Update video resource information.
@@ -515,8 +515,9 @@ class Database:
             video_id: YouTube video ID.
             video_info: Video metadata to update.
             has_native_transcript: Whether video has native subtitles.
-            manual_fields: Fields of video_info typed by the user in this update.
-                Those fields stay as first published; every other field is refreshed.
+            manual_fields: For a manual publication, the fields of video_info the
+                user actually supplied (an empty sequence still marks a new manual
+                upload). ``None`` means an automatic metadata refresh.
         """
         now = datetime.now(timezone.utc)
         updates = ["updated_at = ?"]
@@ -526,24 +527,47 @@ class Database:
             if video_info is not None:
                 data = video_info.to_dict()
                 cursor = await self.execute(
-                    "SELECT video_info FROM video_resources WHERE video_id = ?", (video_id,)
+                    """
+                    SELECT
+                        vr.video_info,
+                        EXISTS(
+                            SELECT 1 FROM files
+                            WHERE video_id = ? AND file_type = 'audio' AND upload_source = 'manual'
+                        ) AS has_manual_audio
+                    FROM video_resources vr
+                    WHERE vr.video_id = ?
+                    """,
+                    (video_id, video_id),
                 )
                 row = await cursor.fetchone()
-                previous = json.loads(row[0]) if row and row[0] else {}
-                manual = sorted(
-                    {field for field in previous.get(self.MANUAL_FIELDS_KEY, ())
-                     if field in self.MANUAL_METADATA_FIELDS}
-                    | {field for field in manual_fields if field in self.MANUAL_METADATA_FIELDS}
-                )
-                if manual:
-                    # Only typed fields are frozen; a concurrent automatic refresh
-                    # may still fill or update everything else.
-                    typed_before = set(previous.get(self.MANUAL_FIELDS_KEY, ()))
-                    data.update(
-                        {field: previous[field] for field in typed_before - set(manual_fields)
-                         if previous.get(field)}
+                previous = json.loads(row[0]) if row and row[0] else None
+                if manual_fields is not None:
+                    data[self.MANUAL_FIELDS_KEY] = sorted(
+                        {
+                            field for field in manual_fields
+                            if field in self.MANUAL_METADATA_FIELDS
+                        }
                     )
-                    data[self.MANUAL_FIELDS_KEY] = manual
+                elif row and row["has_manual_audio"]:
+                    if previous is None:
+                        data[self.MANUAL_FIELDS_KEY] = []
+                    elif self.MANUAL_FIELDS_KEY in previous:
+                        protected = [
+                            field for field in (previous.get(self.MANUAL_FIELDS_KEY) or ())
+                            if field in self.MANUAL_METADATA_FIELDS
+                        ]
+                        for field in protected:
+                            if field in previous and previous[field] is not None:
+                                data[field] = previous[field]
+                        data[self.MANUAL_FIELDS_KEY] = protected
+                    else:
+                        protected = [
+                            field for field in ("title", "author")
+                            if previous.get(field) not in (None, "")
+                        ]
+                        for field in protected:
+                            data[field] = previous[field]
+                        data[self.MANUAL_FIELDS_KEY] = protected
                 updates.append("video_info = ?")
                 params.append(json.dumps(data))
 
@@ -654,6 +678,7 @@ class Database:
             video_info_dict = None
             if row["video_info"]:
                 video_info_dict = json.loads(row["video_info"])
+                video_info_dict.pop(self.MANUAL_FIELDS_KEY, None)
 
             has_native = row["has_native_transcript"]
             has_native_transcript = None
@@ -947,7 +972,26 @@ class Database:
             file_id: File UUID.
         """
         async with self.transaction():
+            cursor = await self.execute(
+                "SELECT video_id, file_type, upload_source FROM files WHERE id = ?",
+                (file_id,),
+            )
+            row = await cursor.fetchone()
             await self.execute("DELETE FROM files WHERE id = ?", (file_id,))
+            if row and row["file_type"] == FileType.AUDIO.value and row["upload_source"] == "manual":
+                cursor = await self.execute(
+                    "SELECT video_info FROM video_resources WHERE video_id = ?",
+                    (row["video_id"],),
+                )
+                info_row = await cursor.fetchone()
+                if info_row and info_row["video_info"]:
+                    data = json.loads(info_row["video_info"])
+                    if isinstance(data, dict) and self.MANUAL_FIELDS_KEY in data:
+                        data.pop(self.MANUAL_FIELDS_KEY)
+                        await self.execute(
+                            "UPDATE video_resources SET video_info = ?, updated_at = ? WHERE video_id = ?",
+                            (json.dumps(data), datetime.now(timezone.utc), row["video_id"]),
+                        )
         logger.debug(f"File record deleted: {file_id}")
 
     # ==================== Task Operations ====================

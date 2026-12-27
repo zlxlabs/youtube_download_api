@@ -7,11 +7,12 @@ returns them without creating a new download task.
 """
 
 import asyncio
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 from heapq import heapify
 from itertools import count
 from pathlib import Path
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Iterable, Iterator
 from typing import Optional
 from uuid import uuid4
 
@@ -92,17 +93,32 @@ QueueEntry = tuple[int, int, str]
 class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
     _queue: list[QueueEntry]  # Heap initialized by asyncio.PriorityQueue.
 
-    async def position(self, task_id: str, runnable: Callable[[QueueEntry], Awaitable[bool]] | None = None) -> int | None:
-        """1-based rank; with ``runnable``, entries it rejects are not counted."""
+    def __init__(self) -> None:
+        super().__init__()
+        self._discard_watchers: list[set[str]] = []
+
+    def position(self, task_id: str) -> int | None:
+        """1-based rank computed from the in-memory heap snapshot."""
         entry = next((item for item in self._queue if item[2] == task_id), None)
         if entry is None:
             return None
-        ahead = sorted(item for item in self._queue if item < entry)
-        if runnable is not None:
-            return 1 + sum([await runnable(item) for item in ahead])
-        return 1 + len(ahead)
+        return 1 + sum(1 for item in self._queue if item < entry)
+
+    @contextmanager
+    def track_discards(self) -> Iterator[set[str]]:
+        watcher: set[str] = set()
+        self._discard_watchers.append(watcher)
+        try:
+            yield watcher
+        finally:
+            for index, active in enumerate(self._discard_watchers):
+                if active is watcher:
+                    del self._discard_watchers[index]
+                    break
 
     def discard(self, task_id: str) -> None:
+        for watcher in self._discard_watchers:
+            watcher.add(task_id)
         remaining = [entry for entry in self._queue if entry[2] != task_id]
         removed = len(self._queue) - len(remaining)
         if removed:
@@ -112,9 +128,10 @@ class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
                 self.task_done()
 
     def requeue_many_nowait(self, entries: Iterable[QueueEntry]) -> None:
-        """Put a whole batch back without suspending, so no entry can be lost halfway."""
+        """Put a whole batch back without suspending, skipping tasks cancelled meanwhile."""
         for entry in entries:
-            self.put_nowait(entry)
+            if not any(entry[2] in watcher for watcher in self._discard_watchers):
+                self.put_nowait(entry)
 
 
 class TaskService:
@@ -702,30 +719,35 @@ class TaskService:
         # A row cancelled while out of the heap is skipped when popped.
         self._task_queue.requeue_many_nowait(entries)
 
+    def track_scan_cancellations(self) -> AbstractContextManager[set[str]]:
+        """Record tasks cancelled while a scan holds them outside the heap."""
+        return self._task_queue.track_discards()
+
     async def get_next_task(self) -> Optional[Task]:
         item = await self.dequeue_task()
         return item[0] if item else None
 
     async def dequeue_task(self, *, wait: bool = True) -> tuple[Task, QueueEntry] | None:
         """Pop a pending task and its original scheduling key for ban deferral."""
-        while True:
-            try:
-                if wait:
-                    async with asyncio.timeout(1.0):
-                        entry = await self._task_queue.get()
-                else:
-                    entry = self._task_queue.get_nowait()
-            except (TimeoutError, asyncio.QueueEmpty):
-                return None
-            self._task_queue.task_done()
-            try:
-                task = await self.db.get_task(entry[2])
-            except BaseException:
-                # The entry already left the heap; put it back before propagating.
-                self._task_queue.requeue_many_nowait([entry])
-                raise
-            if task and task.status == TaskStatus.PENDING:
-                return task, entry
+        with self.track_scan_cancellations():
+            while True:
+                try:
+                    if wait:
+                        async with asyncio.timeout(1.0):
+                            entry = await self._task_queue.get()
+                    else:
+                        entry = self._task_queue.get_nowait()
+                except (TimeoutError, asyncio.QueueEmpty):
+                    return None
+                self._task_queue.task_done()
+                try:
+                    task = await self.db.get_task(entry[2])
+                except BaseException:
+                    # The entry already left the heap; put it back before propagating.
+                    self._task_queue.requeue_many_nowait([entry])
+                    raise
+                if task and task.status == TaskStatus.PENDING:
+                    return task, entry
 
     # 恢复 pending 任务时每批拉取的数量。
     # 历史 bug：曾经硬编码 get_pending_tasks(limit=100) 单次拉取，堆积超过
@@ -805,19 +827,10 @@ class TaskService:
         if task.status == TaskStatus.PENDING:
             breaker = self.ip_ban_breaker
             if breaker is not None and breaker.get_current_level() != IPBanLevel.NORMAL:
-                # A banned task has no real rank: audio needs a probe that one task
-                # wins, so no task reports a heap position while the ban is active.
-                if task.include_audio or breaker.get_current_level() == IPBanLevel.FULLY_BANNED:
-                    return response
-
-                async def unbanned(entry: QueueEntry) -> bool:
-                    queued = await self.db.get_task(entry[2])
-                    return queued is not None and not queued.include_audio
-
-                # Subtitle-only tasks rank among the tasks that can actually run.
-                response.position = await self._task_queue.position(task.id, unbanned)
+                # With a ban active no pending task has a reliable rank, even a
+                # subtitle-only one: probe eligibility can still change the order.
                 return response
-            position = await self._task_queue.position(task.id)
+            position = self._task_queue.position(task.id)
             response.position = position
             if position is None:
                 return response
