@@ -8,12 +8,14 @@ import asyncio
 import sys
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncGenerator, Optional
 
 import fastapi.responses
 import httpx
 import zlx_ops_sdk
+from apscheduler.events import EVENT_JOB_ERROR, JobExecutionEvent
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -60,6 +62,17 @@ scheduler: AsyncIOScheduler | None = None
 startup_time: float = 0
 metrics_collector: MetricsCollector | None = None
 config_warnings: list[str] = []
+
+
+def _log_callback_recovery_error(event: JobExecutionEvent) -> None:
+    if event.job_id == "recover_pending_callbacks" and not isinstance(
+        event.exception, asyncio.CancelledError
+    ):
+        logger.error(
+            "Scheduled callback recovery failed: job_id={job_id} error_type={error_type}",
+            job_id=event.job_id,
+            error_type=type(event.exception).__name__,
+        )
 
 
 @asynccontextmanager
@@ -180,8 +193,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # Restore pending tasks to queue
     await task_service.restore_pending_tasks()
-    await callback_service.recover_pending_callbacks()
-
 
     # Start background worker
     # TODO: 未来支持多 Worker 并发时，根据 settings.download_concurrency 启动多个 worker
@@ -213,14 +224,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Setup scheduler for periodic tasks
     scheduler = AsyncIOScheduler(timezone=settings.tz)
 
-    # Callback outbox recovery: retry unfinished terminal-task callbacks.
-    scheduler.add_job(
-        callback_service.recover_pending_callbacks,
-        "interval",
-        minutes=1,
-        id="recover_pending_callbacks",
-    )
-
     # File cleanup: daily at 3 AM
     scheduler.add_job(
         file_service.cleanup_expired_files,
@@ -238,8 +241,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         id="health_check",
     )
 
-    scheduler.start()
-
     # Record startup time
     startup_time = time.time()
 
@@ -252,6 +253,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         f"(pot_provider={settings.pot_provider_type}, pot_token={'enabled' if settings.cdp_enable_pot_token else 'disabled'})"
     )
 
+    # Start the outbox job when startup yields, then run it every minute.
+    scheduler.add_listener(_log_callback_recovery_error, EVENT_JOB_ERROR)
+    scheduler.add_job(
+        callback_service.recover_pending_callbacks,
+        "interval",
+        minutes=1,
+        id="recover_pending_callbacks",
+        next_run_time=datetime.now(timezone.utc),
+    )
+    scheduler.start()
     yield
 
     # Shutdown

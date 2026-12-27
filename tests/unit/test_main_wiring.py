@@ -11,9 +11,12 @@ video_info_routes / manual_upload_service 使用），DownloadWorker.__init__
 是同一个 DownloaderManager 实例。
 """
 
+import asyncio
+import json
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 # 确保 src.main 可被 import：Settings.api_key 是必填项，模块级代码
@@ -23,7 +26,9 @@ from unittest.mock import AsyncMock
 # 实际使用的 Settings 会在下面通过 monkeypatch 独立注入，互不影响。
 os.environ.setdefault("API_KEY", "test-wiring-placeholder-key")
 
+import httpx
 import pytest
+from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED
 
 import src.main as main_module
 from src.api import video_info_routes
@@ -31,6 +36,8 @@ from src.config import Settings
 from src.core.ip_ban_models import IPBanLevel
 from src.core.worker import DownloadWorker
 from src.db.database import Database
+from src.db.models import CallbackStatus, Task, TaskStatus
+from src.services import callback_service
 from src.services.notify import NotificationService
 
 
@@ -71,8 +78,6 @@ async def test_lifespan_wires_single_shared_downloader_manager(
     # 跳过真实的 worker 任务循环（本测试只关心构造期的依赖注入是否正确，
     # 不需要真的处理任务），避免引入不必要的等待与副作用。
     monkeypatch.setattr(DownloadWorker, "start", AsyncMock())
-    recovery = AsyncMock(return_value=0)
-    monkeypatch.setattr(main_module.CallbackService, "recover_pending_callbacks", recovery)
 
     async with main_module.lifespan(main_module.app):
         assert main_module.downloader_manager is not None
@@ -97,7 +102,101 @@ async def test_lifespan_wires_single_shared_downloader_manager(
         callback_job = main_module.scheduler.get_job("recover_pending_callbacks")
         assert callback_job is not None
         assert callback_job.trigger.interval.total_seconds() == 60
-        recovery.assert_awaited_once_with()
+        assert callback_job.func.__self__ is main_module.callback_service
+
+
+async def test_lifespan_does_not_wait_for_callback_recovery(monkeypatch, wiring_settings):
+    monkeypatch.delenv("SENTRY_DSN", raising=False)
+    monkeypatch.setattr(main_module, "get_settings", lambda: wiring_settings)
+    monkeypatch.setattr(DownloadWorker, "start", AsyncMock())
+    task = Task(
+        id="pending-callback", video_id="video000123",
+        video_url="https://www.youtube.com/watch?v=video000123",
+        status=TaskStatus.COMPLETED, callback_status=CallbackStatus.PENDING,
+        callback_url="https://receiver.example/webhook",
+    )
+    seed_db = Database(wiring_settings.db_path)
+    await seed_db.connect()
+    try:
+        await seed_db.get_or_create_video_resource(task.video_id)
+        await seed_db.create_task(task)
+    finally:
+        await seed_db.disconnect()
+
+    receiving, release, ready, delivered, shutdown = (asyncio.Event() for _ in range(5))
+    requests = []
+
+    async def receive(request):
+        requests.append(request)
+        receiving.set()
+        await release.wait()
+        return httpx.Response(204)
+
+    monkeypatch.setattr(callback_service, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(receive), **kw),
+    ))
+
+    def finished(event):
+        if event.job_id == "recover_pending_callbacks":
+            delivered.set()
+
+    async def serve():
+        async with main_module.lifespan(main_module.app):
+            main_module.scheduler.add_listener(finished, EVENT_JOB_EXECUTED)
+            ready.set()
+            await shutdown.wait()
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(serve())
+        try:
+            async with asyncio.timeout(5):
+                await ready.wait()
+                await receiving.wait()
+                assert not delivered.is_set()
+                pending = await main_module.db.get_task(task.id)
+                assert pending.callback_status == CallbackStatus.PENDING
+                await main_module.callback_service.send_cached_callback(task.id)
+                release.set()
+                await delivered.wait()
+                persisted = await main_module.db.get_task(task.id)
+                assert (persisted.callback_status, persisted.callback_attempts) == (CallbackStatus.SUCCESS, 1)
+                (request,) = requests
+                assert (request.method, str(request.url)) == ("POST", task.callback_url)
+                assert request.headers["x-task-id"] == task.id
+                assert json.loads(request.content)["task_id"] == task.id
+        finally:
+            release.set()
+            shutdown.set()
+
+
+async def test_scheduled_callback_scan_failure_is_logged(monkeypatch, wiring_settings):
+    monkeypatch.delenv("SENTRY_DSN", raising=False)
+    monkeypatch.setattr(main_module, "get_settings", lambda: wiring_settings)
+    monkeypatch.setattr(DownloadWorker, "start", AsyncMock())
+    failure = RuntimeError("callback outbox unavailable")
+    events = asyncio.Queue()
+    errors = []
+
+    async with main_module.lifespan(main_module.app):
+        execute = main_module.db.execute
+
+        async def fail_outbox_scan(sql, params=()):
+            if "callback_status = 'pending'" in sql:
+                raise failure
+            return await execute(sql, params)
+
+        monkeypatch.setattr(main_module.db, "execute", fail_outbox_scan)
+        main_module.scheduler.add_listener(events.put_nowait, EVENT_JOB_ERROR)
+        sink = main_module.logger.add(lambda message: errors.append(message.record), level="ERROR")
+        try:
+            event = await asyncio.wait_for(events.get(), timeout=5)
+            assert event.job_id == "recover_pending_callbacks" and event.exception is failure
+            assert any(
+                record["extra"] == {"job_id": event.job_id, "error_type": "RuntimeError"}
+                for record in errors
+            )
+        finally:
+            main_module.logger.remove(sink)
 
 
 @pytest.mark.asyncio
