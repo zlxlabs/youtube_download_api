@@ -297,6 +297,7 @@ class TestProbeFailureExistingSemantics(object):
         db.save_ip_ban_state.reset_mock()
         db.append_ip_ban_history.reset_mock()
 
+        ban_started = worker.ip_ban_breaker.banned_at
         task = _make_task("probe-fail", include_audio=True, include_transcript=False)
         worker.task_service.get_next_task = AsyncMock(return_value=task)
         worker.db.get_task = AsyncMock(return_value=task)
@@ -315,6 +316,9 @@ class TestProbeFailureExistingSemantics(object):
             await worker._process_next_task()
 
         assert worker.ip_ban_breaker.get_current_level() == IPBanLevel.AUDIO_BANNED
+        assert worker.ip_ban_breaker.banned_at == ban_started
+        assert worker.ip_ban_breaker.last_attempt_at is not None
+        assert worker.ip_ban_breaker.failed_attempts == 1
         worker.notify_service.send_ip_ban_notification.assert_called_once()
 
 

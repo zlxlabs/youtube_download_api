@@ -641,7 +641,7 @@ class DownloadWorker:
 
             download_error = result.get("download_error")
             if isinstance(download_error, DownloaderError):
-                await self._trigger_ban_from_error(download_error)
+                await self._trigger_ban_from_error(download_error, probe_accounted=probe_analyzed)
             elif isinstance(downloader_result, DownloaderResult):
                 audio_details = (downloader_result.failure_details or {}).get("audio", {})
                 if audio_details.get("http_status_code") == 403:
@@ -650,7 +650,7 @@ class DownloadWorker:
                         downloader=downloader_result.downloader,
                         operation="audio",
                         http_status_code=403,
-                    ))
+                    ), probe_accounted=probe_analyzed)
 
             if result["audio_file_id"] is None and (
                 result["transcript_file_id"] is None or (task.include_audio and not task.include_transcript)
@@ -706,7 +706,7 @@ class DownloadWorker:
         except (DownloaderError, AllDownloadersFailed) as e:
             if is_probe and not probe_analyzed:
                 await self.ip_ban_breaker.record_failed_attempt()
-            await self._handle_download_error(task, e)
+            await self._handle_download_error(task, e, probe_accounted=is_probe)
 
         except Exception as e:
             if is_probe and not probe_analyzed:
@@ -1034,10 +1034,20 @@ class DownloadWorker:
             ("audio", task.include_audio, audio_file_id is not None, audio_code),
             ("transcript", task.include_transcript, transcript_file_id is not None, transcript_code),
         ):
-            details[resource] = {"requested": requested, "success": delivered}
-            if requested and not delivered:
-                details[resource]["error_code"] = code or ErrorCode.DOWNLOAD_FAILED.value
-        return json.dumps(details) if any("error_code" in item for item in details.values()) else None
+            if not (requested or delivered):
+                continue
+            details[resource] = {"success": delivered}
+            if not delivered:
+                code = code or ErrorCode.DOWNLOAD_FAILED.value
+                details[resource]["error"] = {
+                    "code": code,
+                    "message": {
+                        ErrorCode.RATE_LIMITED.value: "Rate limited by YouTube",
+                        "NO_TRANSCRIPT": "No transcript available",
+                    }.get(code, "Requested resource could not be delivered"),
+                    "retry_count": task.retry_count,
+                }
+        return json.dumps(details) if any("error" in item for item in details.values()) else None
 
     def _build_failure_details(self, error: DownloaderError) -> str:
         return json.dumps([
@@ -1050,7 +1060,9 @@ class DownloadWorker:
             for a in error.attempts or [error.as_attempt()]
         ])
 
-    async def _handle_download_error(self, task: Task, error: DownloaderError) -> None:
+    async def _handle_download_error(
+        self, task: Task, error: DownloaderError, *, probe_accounted: bool = False,
+    ) -> None:
         """
         Handle download error with retry logic.
 
@@ -1062,7 +1074,7 @@ class DownloadWorker:
         """
         logger.error(f"Task {task.id} failed: {error.error_code.value} - {error.message}")
 
-        await self._trigger_ban_from_error(error)
+        await self._trigger_ban_from_error(error, probe_accounted=probe_accounted)
 
         # 如果是限流错误，调整自适应间隔
         if error.error_code == ErrorCode.RATE_LIMITED:
@@ -1130,46 +1142,48 @@ class DownloadWorker:
 
     async def _try_transcript_fallback(self, task: Task, audio_error_code: ErrorCode) -> bool:
         """Deliver cached or newly fetched captions after audio retries are exhausted."""
-        existing_files = await self.file_service.get_all_files_for_video(task.video_id)
-        existing_transcript = existing_files.get("transcript")
+        probing = False
         result: dict
-        if existing_transcript:
-            result = {
-                "audio_file_id": None,
-                "transcript_file_id": existing_transcript.id,
-                "reused_audio": False,
-                "reused_transcript": True,
-                "downloader": "cached",
-            }
-        else:
-            # 缓存不需要探测许可；只有实际请求才消耗全局熔断探测名额。
-            level = self.ip_ban_breaker.get_current_level()
-            if level == IPBanLevel.FULLY_BANNED:
-                allowed, reason = await self.ip_ban_breaker.try_acquire_probe("transcript_only")
-                if not allowed:
-                    logger.info(f"Task {task.id}: Transcript fallback blocked by full IP ban: {reason}")
-                    return False
+        try:
+            existing_files = await self.file_service.get_all_files_for_video(task.video_id)
+            existing_transcript = existing_files.get("transcript")
+            if existing_transcript:
+                result = {
+                    "audio_file_id": None,
+                    "transcript_file_id": existing_transcript.id,
+                    "reused_audio": False,
+                    "reused_transcript": True,
+                    "downloader": "cached",
+                }
+            else:
+                # 缓存不需要探测许可；只有实际请求才消耗全局熔断探测名额。
+                if self.ip_ban_breaker.get_current_level() == IPBanLevel.FULLY_BANNED:
+                    allowed, reason = await self.ip_ban_breaker.try_acquire_probe("transcript_only")
+                    if not allowed:
+                        logger.info(f"Task {task.id}: Transcript fallback blocked by full IP ban: {reason}")
+                        return False
+                    probing = True
 
-            try:
                 result = await self._execute_download_with_manager(
                     task, None, None, need_audio=False, need_transcript=True,
                 )
-            except DownloadCancelledError:
-                logger.info(f"Task {task.id}: Transcript fallback was cancelled")
-                return False
-            except DownloaderError as e:
-                if level == IPBanLevel.FULLY_BANNED:
-                    await self.ip_ban_breaker.record_failed_attempt()
-                await self._trigger_ban_from_error(e)
-                logger.warning(f"Task {task.id}: Transcript fallback failed: {e.error_code.value}")
-                return False
+        except DownloadCancelledError:
+            logger.info(f"Task {task.id}: Transcript fallback was cancelled")
+            return False
+        except Exception as e:
+            if probing:
+                await self.ip_ban_breaker.record_failed_attempt()
+            if isinstance(e, DownloaderError):
+                await self._trigger_ban_from_error(e, probe_accounted=probing)
+            logger.warning(f"Task {task.id}: Transcript fallback failed ({type(e).__name__}): {e}")
+            return False
 
-            if level == IPBanLevel.FULLY_BANNED:
-                await self._analyze_result_and_update_ban(
-                    result["downloader_result"], True, level, audio_requested=False,
-                )
-            if result["transcript_file_id"] is None:
-                return False
+        if probing:
+            await self._analyze_result_and_update_ban(
+                result["downloader_result"], True, IPBanLevel.FULLY_BANNED, audio_requested=False,
+            )
+        if result["transcript_file_id"] is None:
+            return False
 
         result["failure_details"] = self._delivery_failure_details(
             task, None, result["transcript_file_id"], audio_error_code.value, None,
@@ -1509,7 +1523,9 @@ class DownloadWorker:
                 logger.warning("Full ban probe failed, continuing full ban")
                 await self.ip_ban_breaker.extend_full_ban()
 
-    async def _trigger_ban_from_error(self, error: DownloaderError) -> None:
+    async def _trigger_ban_from_error(
+        self, error: DownloaderError, *, probe_accounted: bool = False,
+    ) -> None:
         """
         根据错误触发熔断。
 
@@ -1527,9 +1543,13 @@ class DownloadWorker:
             return
 
         reason = f"{signal.downloader}: {signal.operation} HTTP 403"
+        level = self.ip_ban_breaker.get_current_level()
+        # 已记过退避的探测仍通知，但只允许更强的新信号改变熔断级别。
         if signal.operation == "transcript":
-            await self.ip_ban_breaker.trigger_full_ban(reason=reason)
+            if not probe_accounted or level != IPBanLevel.FULLY_BANNED:
+                await self.ip_ban_breaker.trigger_full_ban(reason=reason)
             await self.notify_service.send_ip_ban_notification(level="full", reason=reason)
         else:
-            await self.ip_ban_breaker.trigger_audio_ban(reason=reason)
+            if not probe_accounted or level == IPBanLevel.NORMAL:
+                await self.ip_ban_breaker.trigger_audio_ban(reason=reason)
             await self.notify_service.send_ip_ban_notification(level="audio", reason=reason)

@@ -232,7 +232,9 @@ class CallbackService:
         Raises:
             httpx.HTTPError: If request fails.
         """
-        body = payload.model_dump_json()
+        # 只扩展部分成功的载荷；普通完成/失败保留文档定义的键和 null 值。
+        include_result = payload.result is not None and payload.result.partial_success
+        body = payload.model_dump_json(exclude=None if include_result else {"result"})
         timestamp = str(int(time.time()))
 
         headers = {
@@ -298,7 +300,7 @@ class CallbackService:
             status=task.status,
             video_id=task.video_id,
             expires_at=expires_at,
-            result=build_task_result(task),
+            result=await build_task_result(task, self.file_service),
         )
 
         # Add video info for completed tasks

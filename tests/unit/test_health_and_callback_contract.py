@@ -114,16 +114,41 @@ async def test_cached_request_sends_signed_webhook_without_queueing_download(web
         "task_id": task_id, "status": "completed", "video_id": VIDEO_ID,
         "video_info": None, "error": None,
         "expires_at": stored.expires_at.isoformat().replace("+00:00", "Z"),
-        "result": {
-            "has_transcript": True, "audio_fallback": False,
-            "reused_audio": False, "reused_transcript": True,
-            "partial_success": False, "failure_details": None,
-        },
         "files": {"audio": None, "transcript": {
             "url": f"/api/v1/files/{stored.id}", "size": 2,
             "format": "json", "bitrate": None, "language": "en",
         }},
     }
+
+
+@pytest.mark.parametrize("with_transcript", [False, True])
+async def test_audio_cache_hit_preserves_caption_availability_without_delivering_it(webhook_app, tmp_path, with_transcript):
+    client, db, files, _, callbacks, outbound = webhook_app
+    audio = tmp_path / "audio.m4a"
+    audio.write_bytes(b"audio")
+    await files.create_file_record(VIDEO_ID, FileType.AUDIO, audio, quality="128")
+    if with_transcript:
+        transcript = tmp_path / "captions.json"
+        transcript.write_bytes(b"[]")
+        await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
+
+    response = await client.post("/api/v1/tasks", json={
+        "video_url": VIDEO_URL, "include_transcript": False, "callback_url": CALLBACK_URL,
+    })
+    assert response.status_code == 201
+    created = response.json()
+    assert created["cache_hit"] and created["result"]["has_transcript"] is with_transcript
+    saved = await db.get_task(created["task_id"])
+    assert saved is not None and saved.transcript_file_id is None
+    payload = await callbacks._build_payload(saved)
+    polled = await client.get(f"/api/v1/tasks/{saved.id}")
+    assert polled.status_code == 200
+    assert payload.result.model_dump(mode="json") == polled.json()["result"] == created["result"]
+    assert payload.files.transcript is None
+    (delivery,) = outbound
+    wire = json.loads(delivery.content)
+    assert wire["files"]["audio"] is not None and wire["files"]["transcript"] is None
+    assert "result" not in wire
 
 
 @pytest.mark.parametrize("conflicting_field", ["callback_url", "callback_secret"])

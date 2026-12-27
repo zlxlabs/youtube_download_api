@@ -60,13 +60,17 @@ _PRECHECK_REJECT_ERROR_CODES = frozenset(
 )
 
 
-def build_task_result(task: Task) -> Optional[ResultInfoResponse]:
+async def build_task_result(task: Task, file_service: Optional[FileService]) -> Optional[ResultInfoResponse]:
     """Project the committed result identically for polling and webhooks."""
     if task.status != TaskStatus.COMPLETED:
         return None
     details = json.loads(task.failure_details) if task.partial_success and task.failure_details else None
+    has_transcript = task.transcript_file_id is not None
+    # 缓存命中的音频请求只持久化所交付文件；可用但未请求的字幕不应被当作不存在。
+    if not has_transcript and task.reused_audio and not task.include_transcript and file_service is not None:
+        has_transcript = await file_service.get_existing_file(task.video_id, FileType.TRANSCRIPT) is not None
     return ResultInfoResponse(
-        has_transcript=task.transcript_file_id is not None,
+        has_transcript=has_transcript,
         audio_fallback=(
             not task.include_audio and task.include_transcript
             and task.audio_file_id is not None and task.transcript_file_id is None
@@ -818,7 +822,7 @@ class TaskService:
                     thumbnail=info.thumbnail,
                 )
 
-            response.result = build_task_result(task)
+            response.result = await build_task_result(task, self.file_service)
 
             # Get file info
             audio_file = None

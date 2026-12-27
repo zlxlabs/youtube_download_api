@@ -104,7 +104,7 @@ def webhook(monkeypatch, stack):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['complete', 'complete_reused', 'audio_403', 'reused', 'empty', 'both_403'])
+@pytest.mark.parametrize('mode', ['complete', 'complete_reused', 'audio_403', 'reused', 'empty', 'both_403', 'probe_audio_403'])
 async def test_committed_delivery_is_the_webhook_and_polling_result(stack, webhook, tmp_path, mode):
     worker, ytdlp = stack
     source = tmp_path / 'cache.en.srt'
@@ -136,6 +136,12 @@ async def test_committed_delivery_is_the_webhook_and_polling_result(stack, webho
             ErrorCode.RATE_LIMITED, PRIVATE_DETAIL, 403,
         ))
     ytdlp._downloader._tikhub_service.fetch_subtitle = AsyncMock(side_effect=write_caption)
+    if mode == 'probe_audio_403':
+        await worker.ip_ban_breaker.trigger_audio_ban()
+        worker.ip_ban_breaker.banned_at -= timedelta(
+            seconds=worker.settings.ip_ban_min_wait_before_retry + 1,
+        )
+    ban_started = worker.ip_ban_breaker.banned_at
     saved = await run_task(worker)
     app = FastAPI()
     app.include_router(router)
@@ -157,9 +163,9 @@ async def test_committed_delivery_is_the_webhook_and_polling_result(stack, webho
         )
         assert PRIVATE_DETAIL not in saved.failure_details
         assert PRIVATE_DETAIL not in worker.notify_service.notify_failed.await_args.args[1]
-        assert polled['result'] is published.get('result') is None
+        assert polled['result'] is None and 'result' not in published
     else:
-        partial = mode in {'audio_403', 'reused'}
+        partial = mode in {'audio_403', 'reused', 'probe_audio_403'}
         assert saved.status == TaskStatus.COMPLETED and saved.partial_success is partial
         assert saved.transcript_file_id is not None
         assert (saved.audio_file_id is None) is partial
@@ -168,12 +174,20 @@ async def test_committed_delivery_is_the_webhook_and_polling_result(stack, webho
             assert saved.transcript_file_id == cached.id
         details = json.loads(saved.failure_details) if saved.failure_details else None
         assert details == ({
-            'audio': {'requested': True, 'success': False, 'error_code': 'RATE_LIMITED'},
-            'transcript': {'requested': True, 'success': True},
+            'audio': {'success': False, 'error': {
+                'code': 'RATE_LIMITED', 'message': 'Rate limited by YouTube', 'retry_count': 1,
+            }},
+            'transcript': {'success': True},
         } if partial else None)
-        assert polled['result'] == published['result']
-        assert published['result']['partial_success'] is partial
-        assert published['result']['failure_details'] == details
+        assert polled['result']['partial_success'] is partial
+        assert polled['result']['failure_details'] == details
+        if partial:
+            assert published['result'] == polled['result']
+        else:
+            assert 'result' not in published
+    if mode == 'probe_audio_403':
+        assert worker.ip_ban_breaker.banned_at == ban_started
+        assert worker.ip_ban_breaker.get_remaining_time() >= 1700
     normal = mode in {'complete', 'complete_reused'}
     level = IPBanLevel.NORMAL if normal else IPBanLevel.AUDIO_BANNED
     assert worker.ip_ban_breaker.get_current_level() == (
@@ -219,7 +233,7 @@ async def test_ytdlp_transcript_tristate_through_worker(stack, webhook, expected
     assert core._tikhub_service.fetch_subtitle.await_count == int(expected is not False)
     if expected is not True:
         details = json.loads(saved.failure_details)
-        assert details['transcript']['error_code'] == ('NO_TRANSCRIPT' if expected is False else 'DOWNLOAD_FAILED')
+        assert details['transcript']['error']['code'] == ('NO_TRANSCRIPT' if expected is False else 'DOWNLOAD_FAILED')
     if expected is None:
         core._extract_info_only = Mock(return_value=_InfoExtractionResult(info, VIDEO, tracks, True))
         with pytest.raises(AllDownloadersFailed) as exc:
@@ -256,7 +270,7 @@ async def test_structured_ban_signal(stack, webhook, tmp_path, name, status, sto
     if success:
         saved = await run_task(worker, transcript=False)
         assert saved.status == TaskStatus.COMPLETED and saved.audio_downloader == 'other'
-        assert not json.loads(webhook.get_nowait())['result']['partial_success']
+        assert 'result' not in json.loads(webhook.get_nowait())
     else:
         with pytest.raises(AllDownloadersFailed) as exc:
             await manager.download_with_fallback(URL, VIDEO, tmp_path, not transcript, transcript)
@@ -343,6 +357,42 @@ async def test_completed_result_ignores_legacy_list_details(stack, tmp_path):
     pushed = (await worker.callback_service._build_payload(saved)).result
     assert polled == pushed
     assert polled.partial_success and polled.failure_details is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['download', 'store'])
+async def test_transcript_fallback_exception_commits_original_failure(stack, webhook, monkeypatch, phase):
+    worker, ytdlp = stack
+    ytdlp._downloader.download = AsyncMock(side_effect=DownloadError(ErrorCode.NETWORK_ERROR, 'audio failed'))
+    # Avoid the provider's local retry; drive the real Worker with its task retry already exhausted.
+    monkeypatch.setattr(ytdlp, 'should_retry', lambda error: False)
+    ytdlp._downloader._extract_info_only = Mock(return_value=_InfoExtractionResult(
+        VideoInfo(title='Fixture'), VIDEO, raw_tracks(), True,
+    ))
+    ytdlp._downloader._tikhub_service.fetch_subtitle = AsyncMock(side_effect=write_caption)
+    fault = AsyncMock(side_effect=OSError(PRIVATE_DETAIL))
+    if phase == 'store':
+        monkeypatch.setattr(worker.file_service, 'create_file_record', fault)
+    else:
+        manager = worker.downloader_manager
+        download = manager.download_with_fallback
+
+        async def fail_caption_download(**kwargs):
+            if not kwargs['include_audio']:
+                return await fault()
+            return await download(**kwargs)
+
+        monkeypatch.setattr(manager, 'download_with_fallback', fail_caption_download)
+
+    saved = await run_task(worker, transcript=False)
+    fault.assert_awaited_once()
+    assert saved.status == TaskStatus.FAILED and saved.error_code == ErrorCode.NETWORK_ERROR
+    assert saved.audio_file_id is saved.transcript_file_id is None
+    body = webhook.get_nowait()
+    assert PRIVATE_DETAIL.encode() not in body
+    wire = json.loads(body)
+    assert wire['status'] == 'failed' and wire['error']['code'] == 'NETWORK_ERROR'
+    worker.notify_service.notify_failed.assert_awaited_once()
 
 
 @pytest.mark.asyncio
