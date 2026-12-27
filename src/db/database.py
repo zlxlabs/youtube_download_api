@@ -5,12 +5,13 @@ Provides async database operations using aiosqlite.
 Architecture: Video -> Files <- Task (video owns files, tasks reference files)
 """
 
+import asyncio
 import json
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Coroutine, Iterable, Optional
 
 import aiosqlite
 
@@ -100,6 +101,21 @@ sqlite3.register_adapter(datetime, _adapt_datetime_iso)
 sqlite3.register_converter("TIMESTAMP", _convert_timestamp)
 
 
+async def _finish_transaction(
+    operation: Coroutine[Any, Any, None],
+) -> asyncio.CancelledError | None:
+    """Wait for SQLite to finish even if the transaction owner is cancelled again."""
+    task = asyncio.create_task(operation)
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    task.result()
+    return cancellation
+
+
 class Database:
     """Async SQLite database manager."""
 
@@ -113,6 +129,8 @@ class Database:
         self.db_path = db_path
         self.data_dir = data_dir or (db_path.parent if str(db_path) != ":memory:" else None)
         self._connection: Optional[aiosqlite.Connection] = None
+        self._write_lock = asyncio.Lock()
+        self._transaction_owner: asyncio.Task | None = None
 
     async def connect(self) -> None:
         """Establish database connection and create tables."""
@@ -122,6 +140,7 @@ class Database:
         self._connection = await aiosqlite.connect(
             self.db_path,
             detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
+            isolation_level=None,  # Only transaction() opens a multi-statement transaction.
         )
         self._connection.row_factory = aiosqlite.Row
 
@@ -143,15 +162,39 @@ class Database:
         Yields:
             Database connection with transaction support.
         """
-        if not self._connection:
-            raise RuntimeError("Database not connected")
+        async with self._statement_connection() as connection:
+            owner = asyncio.current_task()
+            if owner is not None and owner is self._transaction_owner:
+                # Nested writes belong to the outer transaction, not a separate savepoint.
+                yield connection
+                return
 
-        try:
-            yield self._connection
-            await self._connection.commit()
-        except Exception:
-            await self._connection.rollback()
-            raise
+            self._transaction_owner = owner
+            try:
+                # aiosqlite may execute BEGIN even if this await is cancelled.
+                await connection.execute("BEGIN IMMEDIATE")
+                yield connection
+                cancellation = await _finish_transaction(connection.commit())
+            except BaseException:
+                await _finish_transaction(connection.rollback())
+                raise
+            finally:
+                self._transaction_owner = None
+
+            if cancellation is not None:
+                raise cancellation
+
+    @asynccontextmanager
+    async def _statement_connection(self) -> AsyncGenerator[aiosqlite.Connection, None]:
+        connection = self._connection
+        if connection is None:
+            raise RuntimeError("Database not connected")
+        if self._transaction_owner is not None and asyncio.current_task() is self._transaction_owner:
+            yield connection
+            return
+        # Do not run another coroutine's statement on the owner's connection mid-transaction.
+        async with self._write_lock:
+            yield connection
 
     async def execute(self, sql: str, params: tuple = ()) -> aiosqlite.Cursor:
         """
@@ -164,15 +207,23 @@ class Database:
         Returns:
             Cursor for the executed query.
         """
-        if not self._connection:
-            raise RuntimeError("Database not connected")
-        return await self._connection.execute(sql, params)
+        async with self._statement_connection() as connection:
+            return await connection.execute(sql, params)
+
+    async def _fetchone(self, sql: str, params: tuple = ()) -> aiosqlite.Row | None:
+        async with self._statement_connection() as connection:
+            cursor = await connection.execute(sql, params)
+            return await cursor.fetchone()
+
+    async def _fetchall(self, sql: str, params: tuple = ()) -> Iterable[aiosqlite.Row]:
+        async with self._statement_connection() as connection:
+            cursor = await connection.execute(sql, params)
+            return await cursor.fetchall()
 
     async def _run_migrations(self) -> None:
         """Run database migrations for schema updates."""
         # PRAGMA returns no columns when the tasks table does not exist yet.
-        cursor = await self.execute("PRAGMA table_info(tasks)")
-        column_names = {col["name"] for col in await cursor.fetchall()}
+        column_names = {col["name"] for col in await self._fetchall("PRAGMA table_info(tasks)")}
 
         if column_names:
             # Normalize tasks left behind by the retired IP ban status.
@@ -217,14 +268,12 @@ class Database:
                 logger.info("Migration: Added 'transcript_downloader' column to tasks table")
 
         # Check if files table exists for manual upload migrations
-        cursor = await self.execute(
+        files_table_exists = await self._fetchone(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='files'"
         )
-        files_table_exists = await cursor.fetchone()
 
         if files_table_exists:
-            cursor = await self.execute("PRAGMA table_info(files)")
-            columns = await cursor.fetchall()
+            columns = await self._fetchall("PRAGMA table_info(files)")
             column_names = {col["name"] for col in columns}
 
             if "upload_source" not in column_names:
@@ -254,14 +303,12 @@ class Database:
         # columns; event_type turns it into an append-only event log so
         # append_ip_ban_history can distinguish triggered/upgraded/downgraded/
         # recovered/restored events without overloading unrelated columns).
-        cursor = await self.execute(
+        ip_ban_history_exists = await self._fetchone(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='ip_ban_history'"
         )
-        ip_ban_history_exists = await cursor.fetchone()
 
         if ip_ban_history_exists:
-            cursor = await self.execute("PRAGMA table_info(ip_ban_history)")
-            columns = await cursor.fetchall()
+            columns = await self._fetchall("PRAGMA table_info(ip_ban_history)")
             column_names = {col["name"] for col in columns}
 
             if "event_type" not in column_names:
@@ -436,10 +483,9 @@ class Database:
         Returns:
             VideoResource or None if not found.
         """
-        cursor = await self.execute(
+        row = await self._fetchone(
             "SELECT * FROM video_resources WHERE video_id = ?", (video_id,)
         )
-        row = await cursor.fetchone()
         return self._row_to_video_resource(row) if row else None
 
     async def create_video_resource(self, resource: VideoResource) -> None:
@@ -570,9 +616,8 @@ class Database:
             FROM video_resources vr
             {where_clause}
         """
-        count_cursor = await self.execute(count_sql, tuple(params))
-        count_row = await count_cursor.fetchone()
-        total = count_row[0] if count_row else 0  # type: ignore[index]
+        count_row = await self._fetchone(count_sql, tuple(params))
+        total = count_row[0] if count_row else 0
 
         # 获取分页数据（使用 LEFT JOIN 聚合文件统计）
         params.extend([limit, offset])
@@ -593,8 +638,7 @@ class Database:
             ORDER BY vr.updated_at DESC
             LIMIT ? OFFSET ?
         """
-        cursor = await self.execute(query_sql, tuple(params))
-        rows = await cursor.fetchall()
+        rows = await self._fetchall(query_sql, tuple(params))
 
         # 转换为字典列表
         resources = []
@@ -656,7 +700,7 @@ class Database:
         files = await self.get_files_by_video(video_id)
 
         # 获取相关任务历史（最近 10 条）
-        cursor = await self.execute(
+        task_rows = await self._fetchall(
             """
             SELECT * FROM tasks
             WHERE video_id = ?
@@ -665,7 +709,6 @@ class Database:
             """,
             (video_id,),
         )
-        task_rows = await cursor.fetchall()
         tasks = [self._row_to_task(row) for row in task_rows]
 
         # 构建返回结构（将 datetime 转换为 ISO 格式字符串）
@@ -799,8 +842,7 @@ class Database:
         Returns:
             FileRecord or None if not found.
         """
-        cursor = await self.execute("SELECT * FROM files WHERE id = ?", (file_id,))
-        row = await cursor.fetchone()
+        row = await self._fetchone("SELECT * FROM files WHERE id = ?", (file_id,))
         return self._row_to_file(row) if row else None
 
     async def get_file_by_video(
@@ -834,8 +876,7 @@ class Database:
             sql += " AND language = ?"
             params.append(language)
 
-        cursor = await self.execute(sql, tuple(params))
-        row = await cursor.fetchone()
+        row = await self._fetchone(sql, tuple(params))
         return self._row_to_file(row) if row else None
 
     async def get_files_by_video(self, video_id: str) -> list[FileRecord]:
@@ -848,10 +889,9 @@ class Database:
         Returns:
             List of file records.
         """
-        cursor = await self.execute(
+        rows = await self._fetchall(
             "SELECT * FROM files WHERE video_id = ?", (video_id,)
         )
-        rows = await cursor.fetchall()
         return [self._row_to_file(row) for row in rows]
 
     async def update_file_access_time(self, file_id: str) -> None:
@@ -877,14 +917,13 @@ class Database:
         Returns:
             List of expired file records.
         """
-        cursor = await self.execute(
+        rows = await self._fetchall(
             """
             SELECT * FROM files
             WHERE last_accessed_at < ? OR (last_accessed_at IS NULL AND created_at < ?)
             """,
             (cutoff_time, cutoff_time),
         )
-        rows = await cursor.fetchall()
         return [self._row_to_file(row) for row in rows]
 
     async def delete_file(self, file_id: str) -> None:
@@ -949,8 +988,7 @@ class Database:
         Returns:
             Task object or None if not found.
         """
-        cursor = await self.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        row = await cursor.fetchone()
+        row = await self._fetchone("SELECT * FROM tasks WHERE id = ?", (task_id,))
         return self._row_to_task(row) if row else None
 
     async def get_active_task_by_video(self, video_id: str) -> Optional[Task]:
@@ -967,7 +1005,7 @@ class Database:
         Returns:
             Task object or None if not found.
         """
-        cursor = await self.execute(
+        row = await self._fetchone(
             """
             SELECT * FROM tasks
             WHERE video_id = ? AND status IN ('pending', 'downloading')
@@ -976,7 +1014,6 @@ class Database:
             """,
             (video_id,),
         )
-        row = await cursor.fetchone()
         return self._row_to_task(row) if row else None
 
     async def get_active_tasks_by_video(self, video_id: str) -> list[Task]:
@@ -994,7 +1031,7 @@ class Database:
         Returns:
             按创建时间倒序排列的活跃任务列表，没有则返回空列表。
         """
-        cursor = await self.execute(
+        rows = await self._fetchall(
             """
             SELECT * FROM tasks
             WHERE video_id = ? AND status IN ('pending', 'downloading')
@@ -1002,7 +1039,6 @@ class Database:
             """,
             (video_id,),
         )
-        rows = await cursor.fetchall()
         return [self._row_to_task(row) for row in rows]
 
     async def list_tasks(
@@ -1057,14 +1093,13 @@ class Database:
             where_clause += " AND created_at <= ?"
             params.append(created_before)
 
-        count_cursor = await self.execute(
+        count_row = await self._fetchone(
             f"SELECT COUNT(*) FROM tasks {where_clause}", tuple(params)
         )
-        count_row = await count_cursor.fetchone()
-        total = count_row[0] if count_row else 0  # type: ignore[index]
+        total = count_row[0] if count_row else 0
 
         params.extend([limit, offset])
-        cursor = await self.execute(
+        rows = await self._fetchall(
             f"""
             SELECT * FROM tasks
             {where_clause}
@@ -1073,8 +1108,6 @@ class Database:
             """,
             tuple(params),
         )
-
-        rows = await cursor.fetchall()
         tasks = [self._row_to_task(row) for row in rows]
 
         logger.debug(f"Listed {len(tasks)} tasks (total: {total}, filters: status={status}, search={search})")
@@ -1096,7 +1129,7 @@ class Database:
         Returns:
             List of pending tasks.
         """
-        cursor = await self.execute(
+        rows = await self._fetchall(
             """
             SELECT * FROM tasks
             WHERE status = 'pending'
@@ -1105,7 +1138,6 @@ class Database:
             """,
             (limit, offset),
         )
-        rows = await cursor.fetchall()
         return [self._row_to_task(row) for row in rows]
 
     async def update_task_status(
@@ -1235,10 +1267,9 @@ class Database:
                 "UPDATE tasks SET retry_count = retry_count + 1, status = 'pending' WHERE id = ?",
                 (task_id,),
             )
-            cursor = await self.execute(
+            row = await self._fetchone(
                 "SELECT retry_count FROM tasks WHERE id = ?", (task_id,)
             )
-            row = await cursor.fetchone()
             return row[0] if row else 0
 
     async def reset_downloading_tasks(self) -> int:
@@ -1267,7 +1298,7 @@ class Database:
         Returns:
             Position in queue (1-based), 0 if not in queue.
         """
-        cursor = await self.execute(
+        row = await self._fetchone(
             """
             SELECT COUNT(*) + 1 FROM tasks
             WHERE status = 'pending'
@@ -1275,7 +1306,6 @@ class Database:
             """,
             (task_id,),
         )
-        row = await cursor.fetchone()
         return row[0] if row else 0
 
     # ==================== Callback Operations ====================
@@ -1365,7 +1395,7 @@ class Database:
         Returns:
             Dictionary with pending and downloading counts.
         """
-        cursor = await self.execute(
+        rows = await self._fetchall(
             """
             SELECT status, COUNT(*) as count
             FROM tasks
@@ -1373,7 +1403,6 @@ class Database:
             GROUP BY status
             """
         )
-        rows = await cursor.fetchall()
 
         stats = {"pending": 0, "downloading": 0}
         for row in rows:
@@ -1388,17 +1417,14 @@ class Database:
         Returns:
             Dictionary with video, file, and task counts.
         """
-        video_cursor = await self.execute("SELECT COUNT(*) FROM video_resources")
-        video_row = await video_cursor.fetchone()
-        video_count = video_row[0] if video_row else 0  # type: ignore[index]
+        video_row = await self._fetchone("SELECT COUNT(*) FROM video_resources")
+        video_count = video_row[0] if video_row else 0
 
-        file_cursor = await self.execute("SELECT COUNT(*) FROM files")
-        file_row = await file_cursor.fetchone()
-        file_count = file_row[0] if file_row else 0  # type: ignore[index]
+        file_row = await self._fetchone("SELECT COUNT(*) FROM files")
+        file_count = file_row[0] if file_row else 0
 
-        task_cursor = await self.execute("SELECT COUNT(*) FROM tasks")
-        task_row = await task_cursor.fetchone()
-        task_count = task_row[0] if task_row else 0  # type: ignore[index]
+        task_row = await self._fetchone("SELECT COUNT(*) FROM tasks")
+        task_count = task_row[0] if task_row else 0
 
         return {
             "videos": video_count,
@@ -1413,14 +1439,13 @@ class Database:
         Returns:
             包含各状态任务数量的字典。
         """
-        cursor = await self.execute(
+        rows = await self._fetchall(
             """
             SELECT status, COUNT(*) as count
             FROM tasks
             GROUP BY status
             """
         )
-        rows = await cursor.fetchall()
 
         # 初始化所有状态为 0
         stats = {
@@ -1462,7 +1487,7 @@ class Database:
         cutoff = datetime.now(timezone.utc) - timedelta(days=days)
 
         # 1. 状态分布 + 总数
-        status_cursor = await self.execute(
+        status_rows = await self._fetchall(
             """
             SELECT status, COUNT(*) as count
             FROM tasks
@@ -1471,7 +1496,6 @@ class Database:
             """,
             (cutoff,),
         )
-        status_rows = await status_cursor.fetchall()
         by_status: dict[str, int] = {row["status"]: row["count"] for row in status_rows}
         total = sum(by_status.values())
 
@@ -1480,7 +1504,7 @@ class Database:
         # 失败任务）不能被过滤掉，否则 failures_by_error_code 总和会小于
         # by_status["failed"]，下面的 failure_split 比率也会失真。用 COALESCE
         # 统一归入 "unknown" 桶，与 by_downloader 对 NULL 的处理方式保持一致。
-        error_cursor = await self.execute(
+        error_rows = await self._fetchall(
             """
             SELECT COALESCE(error_code, 'unknown') as error_code, COUNT(*) as count
             FROM tasks
@@ -1489,7 +1513,6 @@ class Database:
             """,
             (cutoff,),
         )
-        error_rows = await error_cursor.fetchall()
         failures_by_error_code: dict[str, int] = {
             row["error_code"]: row["count"] for row in error_rows
         }
@@ -1534,7 +1557,7 @@ class Database:
         }
 
         # 4. 音频/字幕下载器归属分布（NULL 归为 'unknown'：未知/历史数据/复用缓存未下载）
-        audio_downloader_cursor = await self.execute(
+        audio_downloader_rows = await self._fetchall(
             """
             SELECT COALESCE(audio_downloader, 'unknown') as downloader, COUNT(*) as count
             FROM tasks
@@ -1543,12 +1566,11 @@ class Database:
             """,
             (cutoff,),
         )
-        audio_downloader_rows = await audio_downloader_cursor.fetchall()
         audio_downloader_dist: dict[str, int] = {
             row["downloader"]: row["count"] for row in audio_downloader_rows
         }
 
-        transcript_downloader_cursor = await self.execute(
+        transcript_downloader_rows = await self._fetchall(
             """
             SELECT COALESCE(transcript_downloader, 'unknown') as downloader, COUNT(*) as count
             FROM tasks
@@ -1557,7 +1579,6 @@ class Database:
             """,
             (cutoff,),
         )
-        transcript_downloader_rows = await transcript_downloader_cursor.fetchall()
         transcript_downloader_dist: dict[str, int] = {
             row["downloader"]: row["count"] for row in transcript_downloader_rows
         }
@@ -1577,7 +1598,7 @@ class Database:
         # 严格 ISO 周语义：年末/年初几天可能出现"日期属于上一/下一个 ISO 周"
         # 但这里仍按公历年份分桶的情况，跨年边界的周标签可能与真正的 ISO
         # 8601 周号不完全一致，属已知折衷（换取版本兼容性）。
-        weekly_cursor = await self.execute(
+        weekly_rows = await self._fetchall(
             """
             SELECT strftime('%Y', created_at) || '-W' || strftime('%W', created_at)
                    as week,
@@ -1589,7 +1610,6 @@ class Database:
             """,
             (cutoff,),
         )
-        weekly_rows = await weekly_cursor.fetchall()
         weekly_map: dict[str, dict[str, int]] = {}
         for row in weekly_rows:
             week = row["week"]
@@ -1750,11 +1770,10 @@ class Database:
             current_level='normal' 的种子行，只有该行被手动删除等异常场景
             才会出现 None；调用方对 None 与 NORMAL 应做相同处理：不恢复）。
         """
-        cursor = await self.execute(
+        row = await self._fetchone(
             "SELECT current_level, banned_at, last_attempt_at, failed_attempts "
             "FROM ip_ban_status WHERE id = 1"
         )
-        row = await cursor.fetchone()
         if row is None:
             return None
 

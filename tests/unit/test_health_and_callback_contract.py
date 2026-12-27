@@ -259,8 +259,15 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
     await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
 
     cache_inserted = asyncio.Event()
+    conflict_started = asyncio.Event()
     release_cache = asyncio.Event()
     execute = db.execute
+    get_files = db.get_files_by_video
+
+    async def observe_file_lookup(video_id):
+        if video_id == "video000456":
+            conflict_started.set()
+        return await get_files(video_id)
 
     async def pause_after_cache_insert(sql, params=()):
         cursor = await execute(sql, params)
@@ -270,17 +277,19 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
         return cursor
 
     monkeypatch.setattr(db, "execute", pause_after_cache_insert)
+    monkeypatch.setattr(db, "get_files_by_video", observe_file_lookup)
     async with asyncio.timeout(5), asyncio.TaskGroup() as requests:
         cached_request = requests.create_task(client.post("/api/v1/tasks", json={
             "video_url": VIDEO_URL, "include_audio": False, "callback_url": CALLBACK_URL,
         }))
         await cache_inserted.wait()
-        conflict = await client.post("/api/v1/tasks", json={
+        conflict_request = requests.create_task(client.post("/api/v1/tasks", json={
             "video_url": active.json()["video_url"], "callback_url": f"{CALLBACK_URL}-other",
-        })
+        }))
+        await conflict_started.wait()
         release_cache.set()
 
-    assert conflict.status_code == 409
+    assert conflict_request.result().status_code == 409
     cached = cached_request.result()
     assert cached.status_code == 201
     assert cached.json()["cache_hit"] is True

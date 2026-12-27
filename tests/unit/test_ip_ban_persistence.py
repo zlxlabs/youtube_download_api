@@ -73,6 +73,24 @@ class TestDatabaseIPBanPersistence:
         assert state["banned_at"] is None
 
     @pytest.mark.asyncio
+    async def test_outer_rollback_reverts_ip_ban_state_and_history(self, test_db: Database) -> None:
+        with pytest.raises(ValueError, match="abort IP ban write"):
+            async with test_db.transaction():
+                await test_db.save_ip_ban_state(
+                    current_level=IPBanLevel.AUDIO_BANNED,
+                    banned_at=datetime.now(), last_attempt_at=None, failed_attempts=0,
+                )
+                await test_db.append_ip_ban_history("triggered", IPBanLevel.AUDIO_BANNED.value)
+                state = await test_db.load_ip_ban_state()
+                assert state is not None and state["current_level"] == IPBanLevel.AUDIO_BANNED
+                raise ValueError("abort IP ban write")
+
+        state = await test_db.load_ip_ban_state()
+        assert state is not None and state["current_level"] == IPBanLevel.NORMAL
+        cursor = await test_db.execute("SELECT event_type FROM ip_ban_history")
+        assert await cursor.fetchall() == []
+
+    @pytest.mark.asyncio
     async def test_load_returns_none_when_row_missing(self, test_db: Database) -> None:
         """显式删除单行表记录后，读回应返回 None。"""
         await test_db.execute("DELETE FROM ip_ban_status WHERE id = 1")
