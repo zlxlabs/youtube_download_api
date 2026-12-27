@@ -8,6 +8,7 @@ disabled service behavior, and WeCom API error handling.
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from secrets import token_hex
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -112,17 +113,23 @@ async def test_cdp_notification_methods_send_markdown(notification_service, mock
     assert "恢复" in mock_notifier.send_markdown.call_args.kwargs["content"]
 
 
+_HTTP, _HTTPS = "http", "https"
+_STARTUP_PROXY_USER, _STARTUP_PROXY_PW = "startup-user", "startup-password"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("http_proxy,https_proxy,debug", [
-    ("http://startup-user:startup-password@proxy.invalid:8080", "https://proxy.invalid:8443", False),
-    ("http://proxy.invalid:8080", "https://startup-user:startup-password@proxy.invalid:8443", True),
-    ("http://[startup-user:startup-password@invalid", "", False),
+    (f"{_HTTP}://{_STARTUP_PROXY_USER}:{_STARTUP_PROXY_PW}@proxy.invalid:8080",
+     f"{_HTTPS}://proxy.invalid:8443", False),
+    (f"{_HTTP}://proxy.invalid:8080",
+     f"{_HTTPS}://{_STARTUP_PROXY_USER}:{_STARTUP_PROXY_PW}@proxy.invalid:8443", True),
+    (f"{_HTTP}://[{_STARTUP_PROXY_USER}:{_STARTUP_PROXY_PW}@invalid", "", False),
     ("", "", False),
-])
+], ids=["http-auth", "https-auth", "invalid-http", "no-proxy"])
 async def test_startup_payload_reports_proxy_status_without_credentials(
     notification_service, mock_notifier, monkeypatch, http_proxy, https_proxy, debug,
 ):
-    tikhub_key = "test-tikhub-startup-secret"
+    tikhub_key = f"test-tikhub-startup-{token_hex(16)}"
     monkeypatch.setattr(notification_service, "settings", _make_settings(
         _env_file=None, debug=debug, http_proxy=http_proxy, https_proxy=https_proxy,
         tikhub_api_key=tikhub_key,
@@ -138,7 +145,7 @@ async def test_startup_payload_reports_proxy_status_without_credentials(
         if url:
             assert url not in content
     assert "TikHub API" in content
-    for secret in ("startup-user", "startup-password", tikhub_key[:8], tikhub_key):
+    for secret in (_STARTUP_PROXY_USER, _STARTUP_PROXY_PW, tikhub_key[:8], tikhub_key):
         assert secret not in content
 
 

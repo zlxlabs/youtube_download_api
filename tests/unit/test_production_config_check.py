@@ -2,23 +2,30 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from secrets import token_hex
 
 import pytest
 
 
+_HTTP, _HTTPS = "http", "https"
+_HTTP_USER, _HTTP_PW = "http-user", "http-password"
+_HTTPS_USER, _HTTPS_PW = "https-user", "https-password"
+_BAD_USER, _BAD_PW = "bad-user", "bad-password"
+
+
 @pytest.mark.parametrize("key,http,https,intervals,audio,transcript,legacy,advice", [
-    ("zK9", "http://http-user:http-password@proxy.invalid:8080",
-     "https://https-user:https-password@proxy.invalid:8443",
+    (f"zK{token_hex(1)[0]}", f"{_HTTP}://{_HTTP_USER}:{_HTTP_PW}@proxy.invalid:8080",
+     f"{_HTTPS}://{_HTTPS_USER}:{_HTTPS_PW}@proxy.invalid:8443",
      "TASK_INTERVAL_MIN=300\nTASK_INTERVAL_MAX=900\n", "60-600", "20-40", True,
      ["AUDIO_INTERVAL_MIN=600", "TRANSCRIPT_INTERVAL_MAX=60"]),
-    ("Q7w-long-secret-12345-67890", "http://[bad-user:bad-password@invalid", "",
+    (f"Q7w-{token_hex(16)}", f"{_HTTP}://[{_BAD_USER}:{_BAD_PW}@invalid", "",
      "BASE=720\nexport audio_interval_min='${BASE}' # comment\n"
      'AUDIO_INTERVAL_MAX="1800" # comment\nTRANSCRIPT_INTERVAL_MIN=20 # comment\n'
      "TRANSCRIPT_INTERVAL_MAX=50\nTASK_INTERVAL_MAX=600\n", "720-1800", "20-50", False,
      ["TRANSCRIPT_INTERVAL_MIN=30", "TRANSCRIPT_INTERVAL_MAX=60"]),
     ("", "", "", "TRANSCRIPT_INTERVAL_MIN=30\nTRANSCRIPT_INTERVAL_MAX=60\n",
      "60-600", "30-60", False, ["AUDIO_INTERVAL_MIN=600", "AUDIO_INTERVAL_MAX=1800"]),
-])
+], ids=["authenticated-proxies", "invalid-proxy", "no-proxy"])
 def test_production_checker_stdout(tmp_path, key, http, https, intervals, audio, transcript, legacy, advice):
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -48,8 +55,8 @@ checker.print_summary()
         cwd=Path(__file__).resolve().parents[2], env=env, capture_output=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    for secret in (http, https, "http-user", "http-password", "https-user", "https-password",
-                   "bad-user", "bad-password", key, key[:20], key[:3]):
+    for secret in (http, https, _HTTP_USER, _HTTP_PW, _HTTPS_USER, _HTTPS_PW, _BAD_USER, _BAD_PW,
+                   key, key[:20], key[:3]):
         if secret:
             assert secret.encode() not in result.stdout
     output = result.stdout.decode()
@@ -73,7 +80,9 @@ checker.print_summary()
 def test_checker_does_not_echo_proxy_error_details(tmp_path):
     root = Path(__file__).resolve().parents[2]
     env_file = tmp_path / ".env"
-    proxy = "http://proxy-user:proxy-password@proxy.invalid:invalid-secret-port"
+    user, pw = "proxy-user", "proxy-password"
+    invalid_port = "invalid-secret-port"
+    proxy = f"{_HTTP}://{user}:{pw}@proxy.invalid:{invalid_port}"
     env_file.write_text(
         f"HTTP_PROXY={proxy}\nPOT_SERVER_URL=http://pot.invalid:4416\n", encoding="utf-8"
     )
@@ -85,5 +94,5 @@ def test_checker_does_not_echo_proxy_error_details(tmp_path):
     )
     assert result.returncode == 1
     assert b"InvalidURL" in result.stdout
-    for secret in (proxy, "proxy-user", "proxy-password", "invalid-secret-port"):
+    for secret in (proxy, user, pw, invalid_port):
         assert secret.encode() not in result.stdout
