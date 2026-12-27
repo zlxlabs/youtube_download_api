@@ -261,14 +261,14 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
     stored = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
 
     cache_inserted = asyncio.Event()
-    conflict_started = asyncio.Event()
+    conflict_waiting_for_lock = asyncio.Event()
     release_cache = asyncio.Event()
     cache_committed = asyncio.Event()
     connection = db._connection
     assert connection is not None
     execute_sql, commit, rollback = connection.execute, connection.commit, connection.rollback
     execute = db.execute
-    get_files = db.get_files_by_video
+    original_acquire = db._write_lock.acquire
     premature_sql = []
     premature_rollbacks = []
 
@@ -286,10 +286,11 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
             premature_rollbacks.append(asyncio.current_task())
         await rollback()
 
-    async def observe_file_lookup(video_id):
-        if video_id == active_video_id:
-            conflict_started.set()
-        return await get_files(video_id)
+    async def observe_lock_acquire():
+        if (cache_inserted.is_set() and not cache_committed.is_set()
+                and asyncio.current_task() is not db._transaction_owner):
+            conflict_waiting_for_lock.set()
+        return await original_acquire()
 
     async def pause_after_cache_insert(sql, params=()):
         cursor = await execute(sql, params)
@@ -302,7 +303,7 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
     monkeypatch.setattr(connection, "commit", observe_commit)
     monkeypatch.setattr(connection, "rollback", observe_rollback)
     monkeypatch.setattr(db, "execute", pause_after_cache_insert)
-    monkeypatch.setattr(db, "get_files_by_video", observe_file_lookup)
+    monkeypatch.setattr(db._write_lock, "acquire", observe_lock_acquire)
     async with asyncio.timeout(5), asyncio.TaskGroup() as requests:
         cached_request = requests.create_task(client.post("/api/v1/tasks", json={
             "video_url": VIDEO_URL, "include_audio": False, "callback_url": CALLBACK_URL,
@@ -312,10 +313,10 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
         conflict_request = requests.create_task(client.post("/api/v1/tasks", json={
             "video_url": active.json()["video_url"], "callback_url": f"{CALLBACK_URL}-other",
         }))
-        await conflict_started.wait()
-        await asyncio.sleep(0)  # Let the conflicting request reach the SQLite lock.
-        assert not conflict_request.done()
+        await conflict_waiting_for_lock.wait()
+        assert db._write_lock.locked()
         assert connection.in_transaction and not cache_committed.is_set()
+        assert not conflict_request.done()
         assert not premature_sql and not premature_rollbacks
         release_cache.set()
 
