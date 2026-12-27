@@ -8,6 +8,7 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, status
@@ -297,6 +298,7 @@ async def get_cookie_info(_: ApiKeyDep) -> CookieInfoResponse:
         401: {"model": ErrorResponse, "description": "Unauthorized"},
         403: {"model": ErrorResponse, "description": "Forbidden"},
         400: {"model": ErrorResponse, "description": "Invalid cookie format"},
+        409: {"model": ErrorResponse, "description": "COOKIE_FILE is not configured"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
     summary="更新 Cookie",
@@ -311,6 +313,14 @@ async def update_cookie(
 
     自动验证内容格式，可选创建备份。
     """
+    configured_path = get_settings().cookie_file
+    if not configured_path:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="COOKIE_FILE is not configured",
+        )
+    cookie_path = Path(configured_path)
+
     try:
         # 验证内容格式
         validation = validate_cookie_content(request.content)
@@ -324,22 +334,23 @@ async def update_cookie(
                 },
             )
 
-        cookie_path = get_cookie_file_path()
-
         # 创建备份
         backup_path = None
         if request.create_backup and cookie_path.exists():
             backup_path = create_cookie_backup(cookie_path)
 
-        # 确保父目录存在
-        cookie_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # 写入新内容
-        cookie_path.write_text(request.content, encoding="utf-8")
-
-        # 在 Unix 系统上设置文件权限为 600
-        if os.name != "nt":
-            os.chmod(cookie_path, 0o600)
+        # 对已配置的符号链接保留原有语义：替换其目标，不替换链接本身。
+        target = cookie_path.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # 同目录、仅所有者可读写的临时文件；关闭后原子发布（Windows 亦适用）。
+        temp = NamedTemporaryFile(dir=target.parent, delete=False)
+        temp_path = Path(temp.name)
+        try:
+            with temp:
+                temp.write(request.content.encode("utf-8"))
+            temp_path.replace(target)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
         logger.info(f"Updated cookie file: {cookie_path}")
 
