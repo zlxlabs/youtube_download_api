@@ -7,6 +7,7 @@ returns them without creating a new download task.
 """
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -57,6 +58,24 @@ _PRECHECK_REJECT_ERROR_CODES = frozenset(
         ErrorCode.VIDEO_LIVE_STREAM,
     }
 )
+
+
+def build_task_result(task: Task) -> Optional[ResultInfoResponse]:
+    """Project the committed result identically for polling and webhooks."""
+    if task.status != TaskStatus.COMPLETED:
+        return None
+    details = json.loads(task.failure_details) if task.partial_success and task.failure_details else None
+    return ResultInfoResponse(
+        has_transcript=task.transcript_file_id is not None,
+        audio_fallback=(
+            not task.include_audio and task.include_transcript
+            and task.audio_file_id is not None and task.transcript_file_id is None
+        ),
+        reused_audio=task.reused_audio,
+        reused_transcript=task.reused_transcript,
+        partial_success=task.partial_success,
+        failure_details=details if isinstance(details, dict) else None,
+    )
 
 
 class VideoNotDownloadableError(Exception):
@@ -799,23 +818,7 @@ class TaskService:
                     thumbnail=info.thumbnail,
                 )
 
-            # Build result info
-            # Determine has_transcript based on whether transcript file exists
-            has_transcript = task.transcript_file_id is not None
-            # audio_fallback: requested transcript only but got audio instead
-            audio_fallback = (
-                not task.include_audio
-                and task.include_transcript
-                and task.audio_file_id is not None
-                and task.transcript_file_id is None
-            )
-
-            response.result = ResultInfoResponse(
-                has_transcript=has_transcript,
-                audio_fallback=audio_fallback,
-                reused_audio=task.reused_audio,
-                reused_transcript=task.reused_transcript,
-            )
+            response.result = build_task_result(task)
 
             # Get file info
             audio_file = None

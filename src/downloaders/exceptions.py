@@ -19,7 +19,9 @@ class DownloaderAttempt:
 
     downloader: str  # 下载器名称，如 "cdp" / "ytdlp" / "tikhub"
     error_code: str  # 错误码字符串（ErrorCode.value，或熔断器等非 ErrorCode 场景的自定义标识）
-    message: str  # 失败原因描述
+    message: str  # 仅供内部诊断
+    operation: Optional[str] = None
+    http_status_code: Optional[int] = None
 
 
 class DownloaderError(Exception):
@@ -34,6 +36,7 @@ class DownloaderError(Exception):
         stop_fallback: bool = False,
         operation: Optional[str] = None,
         transcript_confirmed_absent: bool = False,
+        attempts: Optional[list[DownloaderAttempt]] = None,
     ):
         self.message = message
         self.error_code = error_code
@@ -42,7 +45,19 @@ class DownloaderError(Exception):
         self.stop_fallback = stop_fallback  # 是否停止降级（True 表示不再尝试其他下载器）
         self.operation = operation  # 操作类型："audio" | "transcript" | "mixed"（用于熔断分级）
         self.transcript_confirmed_absent = transcript_confirmed_absent
+        self.attempts = attempts or []
         super().__init__(message)
+
+    def as_attempt(
+        self, downloader: Optional[str] = None, operation: Optional[str] = None,
+    ) -> DownloaderAttempt:
+        return DownloaderAttempt(
+            downloader=downloader or self.downloader or "unknown",
+            error_code=self.error_code.value,
+            message=self.message,
+            operation=self.operation or operation,
+            http_status_code=self.http_status_code,
+        )
 
     def __str__(self) -> str:
         if self.downloader:
@@ -69,13 +84,16 @@ class AllDownloadersFailed(DownloaderError):
         errors: list[str],
         error_code: ErrorCode = ErrorCode.DOWNLOAD_FAILED,
         attempts: Optional[list[DownloaderAttempt]] = None,
+        primary_attempt: Optional[DownloaderAttempt] = None,
     ):
         self.errors = errors
-        # 结构化的每次下载器尝试记录（下载器名/错误码/消息），用于失败归因持久化。
-        # 旧调用点未传入时默认为空列表，保持向后兼容。
-        self.attempts: list[DownloaderAttempt] = attempts or []
         error_msg = "\n".join(f"  · {e}" for e in errors)
+        primary = primary_attempt or (attempts[-1] if attempts else None)
         super().__init__(
             message=f"All downloaders failed:\n{error_msg}",
             error_code=error_code,
+            downloader=primary.downloader if primary else None,
+            operation=primary.operation if primary else None,
+            http_status_code=primary.http_status_code if primary else None,
+            attempts=attempts,
         )

@@ -21,7 +21,9 @@ from src.core.downloader import (
 from src.core.ip_ban_breaker import IPBanCircuitBreaker, calculate_ban_recovery_time
 from src.core.ip_ban_models import ExecutionDecision, IPBanLevel, IPBanStateChangeContext
 from src.db.database import Database
-from src.downloaders.exceptions import AllDownloadersFailed, DownloaderAttempt, DownloaderError
+from src.downloaders.exceptions import (
+    AllDownloadersFailed, DownloaderError, DownloaderNotAvailable,
+)
 from src.downloaders.manager import DownloaderManager
 from src.downloaders.models import DownloaderResult
 from src.db.models import (
@@ -626,9 +628,10 @@ class DownloadWorker:
             # _execute_download_with_manager 在成功路径上会显式写入
             # downloader_result（以及 audio_requested/transcript_requested，
             # 用于区分"真正探测到仍失败"与"任务本不需要/走了缓存复用"）。
-            if is_probe and isinstance(result.get("downloader_result"), DownloaderResult):
+            downloader_result = result.get("downloader_result")
+            if is_probe and isinstance(downloader_result, DownloaderResult):
                 await self._analyze_result_and_update_ban(
-                    result["downloader_result"],
+                    downloader_result,
                     was_probe=True,
                     ban_level_before=ban_level_before,
                     audio_requested=result.get("audio_requested", True),
@@ -636,14 +639,39 @@ class DownloadWorker:
                 )
                 probe_analyzed = True
 
-            if task.include_audio and result["audio_file_id"] is None and result["transcript_file_id"] is None:
+            download_error = result.get("download_error")
+            if isinstance(download_error, DownloaderError):
+                await self._trigger_ban_from_error(download_error)
+            elif isinstance(downloader_result, DownloaderResult):
+                audio_details = (downloader_result.failure_details or {}).get("audio", {})
+                if audio_details.get("http_status_code") == 403:
+                    await self._trigger_ban_from_error(DownloaderError(
+                        message="Audio download returned HTTP 403",
+                        downloader=downloader_result.downloader,
+                        operation="audio",
+                        http_status_code=403,
+                    ))
+
+            if result["audio_file_id"] is None and (
+                result["transcript_file_id"] is None or (task.include_audio and not task.include_transcript)
+            ):
                 raise DownloaderError(
-                    "Audio task completed without any deliverable resource",
+                    "Download completed without any deliverable resource",
                     error_code=ErrorCode.DOWNLOAD_FAILED,
                 )
 
-            # Update task completion with retry logic
-            # 这是关键操作，如果失败会导致任务状态不一致
+            # 完成状态、文件引用、缺项详情一次提交，以提交结果驱动通知与回调。
+            audio_code = download_error.error_code.value if download_error else None
+            transcript_code = audio_code
+            if isinstance(downloader_result, DownloaderResult):
+                audio_code = downloader_result.audio_error_code
+                transcript_code = downloader_result.transcript_error_code
+                if downloader_result.has_transcript is False:
+                    transcript_code = "NO_TRANSCRIPT"
+            result["failure_details"] = self._delivery_failure_details(
+                task, result["audio_file_id"], result["transcript_file_id"],
+                audio_code, transcript_code,
+            )
             await self._update_task_completed_with_retry(task.id, result)
 
             logger.info(f"Task {task.id} completed successfully")
@@ -752,9 +780,20 @@ class DownloadWorker:
         )
 
         # 使用下载器管理器下载（自动降级）
-        return await self._execute_download_with_manager(
-            task, existing_audio, existing_transcript, need_audio, need_transcript
-        )
+        try:
+            return await self._execute_download_with_manager(
+                task, existing_audio, existing_transcript, need_audio, need_transcript
+            )
+        except (AllDownloadersFailed, DownloaderNotAvailable) as error:
+            if not (task.include_audio and task.include_transcript and (existing_audio or existing_transcript)):
+                raise
+            return {
+                "audio_file_id": existing_audio.id if existing_audio else None,
+                "transcript_file_id": existing_transcript.id if existing_transcript else None,
+                "reused_audio": existing_audio is not None,
+                "reused_transcript": existing_transcript is not None,
+                "download_error": error,
+            }
 
     async def _execute_download_with_manager(
         self,
@@ -806,7 +845,7 @@ class DownloadWorker:
 
                 # Audio fallback 逻辑：仅字幕模式但无字幕时，自动下载音频
                 audio_fallback = False
-                if not need_audio and need_transcript and result.has_transcript is False:
+                if not task.include_audio and need_transcript and result.has_transcript is False:
                     logger.info(
                         f"Task {task.id}: No transcript available, falling back to audio download"
                     )
@@ -982,48 +1021,34 @@ class DownloadWorker:
         )
         logger.debug(f"Updated video resource: {video_id}")
 
-    # 单条失败详情 message 的截断长度，避免超长日志片段撑爆 failure_details 列
-    _FAILURE_MESSAGE_MAX_LEN = 200
+    @staticmethod
+    def _delivery_failure_details(
+        task: Task,
+        audio_file_id: Optional[str],
+        transcript_file_id: Optional[str],
+        audio_code: Optional[str],
+        transcript_code: Optional[str],
+    ) -> Optional[str]:
+        details: dict[str, dict] = {}
+        for resource, requested, delivered, code in (
+            ("audio", task.include_audio, audio_file_id is not None, audio_code),
+            ("transcript", task.include_transcript, transcript_file_id is not None, transcript_code),
+        ):
+            details[resource] = {"requested": requested, "success": delivered}
+            if requested and not delivered:
+                details[resource]["error_code"] = code or ErrorCode.DOWNLOAD_FAILED.value
+        return json.dumps(details) if any("error_code" in item for item in details.values()) else None
 
     def _build_failure_details(self, error: DownloaderError) -> str:
-        """
-        构建失败归因 JSON 字符串，写入 tasks.failure_details 列。
-
-        - AllDownloadersFailed 且携带结构化 attempts：使用 attempts 列表，
-          每个下载器一条记录（下载器名/error_code/message），完整还原整条
-          降级链的尝试结果。
-        - 其他情况（普通 DownloaderError，如任务级超时、未预期异常转换后的
-          单次错误，或 AllDownloadersFailed 未携带 attempts 的旧路径）：
-          退化为单条记录。
-
-        Args:
-            error: 失败异常（DownloaderError 或其子类 AllDownloadersFailed）。
-
-        Returns:
-            JSON 字符串，形如
-            '[{"downloader": "cdp", "error_code": "CDP_NO_COOKIES", "message": "..."}]'
-        """
-        attempts: list[DownloaderAttempt]
-        if isinstance(error, AllDownloadersFailed) and error.attempts:
-            attempts = error.attempts
-        else:
-            attempts = [
-                DownloaderAttempt(
-                    downloader=error.downloader or "unknown",
-                    error_code=error.error_code.value,
-                    message=error.message,
-                )
-            ]
-
-        records = [
+        return json.dumps([
             {
                 "downloader": a.downloader,
                 "error_code": a.error_code,
-                "message": a.message[: self._FAILURE_MESSAGE_MAX_LEN],
+                "operation": a.operation,
+                "http_status_code": a.http_status_code,
             }
-            for a in attempts
-        ]
-        return json.dumps(records, ensure_ascii=False)
+            for a in error.attempts or [error.as_attempt()]
+        ])
 
     async def _handle_download_error(self, task: Task, error: DownloaderError) -> None:
         """
@@ -1037,44 +1062,13 @@ class DownloadWorker:
         """
         logger.error(f"Task {task.id} failed: {error.error_code.value} - {error.message}")
 
-        # 检查是否需要触发 IP 熔断
-        if isinstance(error, DownloaderError):
-            await self._trigger_ban_from_error(error)
+        await self._trigger_ban_from_error(error)
 
         # 如果是限流错误，调整自适应间隔
         if error.error_code == ErrorCode.RATE_LIMITED:
             self._on_rate_limited()
 
-        # 字幕降级逻辑：音频失败时尝试下载字幕作为备选
-        # 条件：1) 用户请求了音频但未请求字幕 2) 音频下载失败 3) 尚未尝试过字幕降级
-        if (
-            task.include_audio
-            and not task.include_transcript
-            and isinstance(error, (DownloaderError, AllDownloadersFailed))
-            and not getattr(task, "_transcript_fallback_attempted", False)
-        ):
-            logger.info(
-                f"Task {task.id}: Audio download failed, attempting transcript fallback "
-                f"(transcript download has lower risk of rate limiting)"
-            )
-
-            # 尝试字幕降级
-            transcript_fallback_success = await self._try_transcript_fallback(task)
-
-            if transcript_fallback_success:
-                # 字幕降级成功，任务完成
-                logger.info(
-                    f"Task {task.id}: Transcript fallback succeeded, task completed with transcript only"
-                )
-                return
-            else:
-                # 字幕降级失败，继续原有的失败处理逻辑
-                logger.warning(
-                    f"Task {task.id}: Transcript fallback failed or video has no transcript, "
-                    f"task will be marked as failed"
-                )
-
-        if is_retryable_error(error.error_code):
+        if not isinstance(error, DownloaderNotAvailable) and is_retryable_error(error.error_code):
             config = RETRY_CONFIG.get(error.error_code, {})
             max_retries = config.get("max_retries", 0)
 
@@ -1097,11 +1091,18 @@ class DownloadWorker:
                         self.task_service.task_queue.put((RETRY_QUEUE_PRIORITY, tid))))
                 return
 
+        if task.include_audio and not task.include_transcript:
+            if await self._try_transcript_fallback(task, error.error_code):
+                return
+
         await self.db.update_task_status(
             task_id=task.id,
             status=TaskStatus.FAILED,
             error_code=error.error_code,
-            error_message=error.message,
+            error_message=(
+                "No configured resource downloader is available"
+                if isinstance(error, DownloaderNotAvailable) else error.error_code.value
+            ),
             failure_details=self._build_failure_details(error),
         )
 
@@ -1111,20 +1112,13 @@ class DownloadWorker:
 
         task_updated = await self.db.get_task(task.id)
         if task_updated:
-            # 提取失败的下载器列表（如果是 AllDownloadersFailed 错误）
-            # errors 格式: ["ytdlp: error message", "tikhub: error message"]
-            # 注意: 快速失败场景（如直播检测）errors 不含下载器名称，需过滤
+            # 失败通知使用编排层记录的下载器归因，而非解析展示文本。
             failed_downloaders = None
             if isinstance(error, AllDownloadersFailed):
-                known_downloaders = {"cdp", "ytdlp", "tikhub"}
-                parsed = [
-                    err.split(":")[0].strip()
-                    for err in error.errors
-                    if ":" in err
-                ]
-                failed_downloaders = [
-                    name for name in parsed if name in known_downloaders
-                ] or None
+                failed_downloaders = list(dict.fromkeys(
+                    attempt.downloader for attempt in error.attempts
+                    if attempt.downloader in {"cdp", "ytdlp", "tikhub"}
+                )) or None
 
             await self.notify_service.notify_failed(
                 task_updated, error.message, failed_downloaders=failed_downloaders
@@ -1133,150 +1127,54 @@ class DownloadWorker:
             if task_updated.callback_url:
                 self._send_callback_background(task_updated)
 
-    async def _try_transcript_fallback(self, task: Task) -> bool:
-        """
-        尝试字幕降级：音频下载失败时，尝试仅下载字幕。
-
-        字幕下载对风控的影响更小，可以作为备选方案。
-
-        Args:
-            task: 失败的任务
-
-        Returns:
-            是否成功下载字幕并完成任务
-        """
-        try:
-            # 标记已尝试字幕降级（避免重复尝试）
-            # 注意：这个标记只在内存中，不持久化
-            task._transcript_fallback_attempted = True  # type: ignore
-
-            # 1. 检查是否已有字幕缓存
-            existing_files = await self.file_service.get_all_files_for_video(task.video_id)
-            existing_transcript = existing_files.get("transcript")
-
-            if existing_transcript:
-                logger.info(
-                    f"Task {task.id}: Found cached transcript for video {task.video_id}, "
-                    f"using cached file"
-                )
-                # 直接使用缓存的字幕完成任务
-                # 归属列保持 None：reused_transcript=True 已表达"来自缓存"，
-                # 不写占位值（如 'cache'）
-                await self.db.update_task_completed(
-                    task_id=task.id,
-                    audio_file_id=None,
-                    transcript_file_id=existing_transcript.id,
-                    reused_audio=False,
-                    reused_transcript=True,
-                )
-
-                # 发送完成通知
-                task_updated = await self.db.get_task(task.id)
-                if task_updated:
-                    await self.notify_service.notify_completed(
-                        task_updated, downloader="cached", transcript_fallback=True
-                    )
-                    if task_updated.callback_url:
-                        self._send_callback_background(task_updated)
-
-                return True
-
-            # 2. 尝试下载字幕
-            logger.info(f"Task {task.id}: Attempting to download transcript only")
-
-            with tempfile.TemporaryDirectory() as temp_dir:
-                output_dir = Path(temp_dir)
-
-                try:
-                    # 使用下载器管理器下载字幕
-                    result: DownloaderResult = (
-                        await self.downloader_manager.download_with_fallback(
-                            video_url=task.video_url,
-                            video_id=task.video_id,
-                            output_dir=output_dir,
-                            include_audio=False,  # 仅字幕
-                            include_transcript=True,
-                        )
-                    )
-
-                    # 检查是否成功获取字幕
-                    if not result.has_transcript or not result.transcript_path:
-                        logger.info(
-                            f"Task {task.id}: Video {task.video_id} has no available transcript"
-                        )
-                        return False
-
-                    logger.info(
-                        f"Task {task.id}: Successfully downloaded transcript using {result.downloader}"
-                    )
-
-                    # 保存视频元数据
-                    from src.db.models import VideoInfo as DbVideoInfo
-
-                    video_info = DbVideoInfo(
-                        title=result.video_metadata.title,
-                        author=result.video_metadata.author,
-                        channel_id=result.video_metadata.channel_id,
-                        duration=result.video_metadata.duration,
-                        description=result.video_metadata.description,
-                        upload_date=result.video_metadata.upload_date,
-                        view_count=result.video_metadata.view_count,
-                        thumbnail=result.video_metadata.thumbnail,
-                    )
-
-                    await self._update_video_resource(
-                        task.video_id,
-                        video_info,
-                        result.has_transcript,
-                    )
-
-                    # 保存字幕文件
-                    lang = self._extract_language(result.transcript_path)
-                    transcript_file = await self.file_service.create_file_record(
-                        video_id=task.video_id,
-                        file_type=FileType.TRANSCRIPT,
-                        source_path=result.transcript_path,
-                        language=lang,
-                        video_title=video_info.title,
-                    )
-
-                    # 标记任务完成（仅字幕，音频为 None）
-                    await self.db.update_task_completed(
-                        task_id=task.id,
-                        audio_file_id=None,
-                        transcript_file_id=transcript_file.id,
-                        reused_audio=False,
-                        reused_transcript=False,
-                        transcript_downloader=result.downloader,
-                    )
-
-                    # 发送完成通知
-                    task_updated = await self.db.get_task(task.id)
-                    if task_updated:
-                        await self.notify_service.notify_completed(
-                            task_updated,
-                            downloader=result.downloader,
-                            transcript_fallback=True,
-                        )
-                        if task_updated.callback_url:
-                            self._send_callback_background(task_updated)
-
-                    return True
-
-                except (DownloaderError, AllDownloadersFailed) as e:
-                    # 字幕下载也失败了
-                    logger.warning(
-                        f"Task {task.id}: Transcript download failed: {e.error_code.value} - {e.message}"
-                    )
+    async def _try_transcript_fallback(self, task: Task, audio_error_code: ErrorCode) -> bool:
+        """Deliver cached or newly fetched captions after audio retries are exhausted."""
+        existing_files = await self.file_service.get_all_files_for_video(task.video_id)
+        existing_transcript = existing_files.get("transcript")
+        if existing_transcript:
+            result = {
+                "audio_file_id": None,
+                "transcript_file_id": existing_transcript.id,
+                "reused_audio": False,
+                "reused_transcript": True,
+                "downloader": "cached",
+            }
+        else:
+            # 缓存不需要探测许可；只有实际请求才消耗全局熔断探测名额。
+            level = self.ip_ban_breaker.get_current_level()
+            if level == IPBanLevel.FULLY_BANNED:
+                allowed, reason = await self.ip_ban_breaker.try_acquire_probe("transcript_only")
+                if not allowed:
+                    logger.info(f"Task {task.id}: Transcript fallback blocked by full IP ban: {reason}")
                     return False
 
-        except Exception as e:
-            # 字幕降级过程中出现未预期错误
-            logger.error(
-                f"Task {task.id}: Unexpected error during transcript fallback: {e}",
-                exc_info=True,
-            )
-            return False
+            try:
+                result = await self._execute_download_with_manager(
+                    task, None, None, need_audio=False, need_transcript=True,
+                )
+            except DownloadCancelledError:
+                logger.info(f"Task {task.id}: Transcript fallback was cancelled")
+                return False
+            except DownloaderError as e:
+                if level == IPBanLevel.FULLY_BANNED:
+                    await self.ip_ban_breaker.record_failed_attempt()
+                await self._trigger_ban_from_error(e)
+                logger.warning(f"Task {task.id}: Transcript fallback failed: {e.error_code.value}")
+                return False
+
+            if level == IPBanLevel.FULLY_BANNED:
+                await self._analyze_result_and_update_ban(
+                    result["downloader_result"], True, level, audio_requested=False,
+                )
+            if result["transcript_file_id"] is None:
+                return False
+
+        result["failure_details"] = self._delivery_failure_details(
+            task, None, result["transcript_file_id"], audio_error_code.value, None,
+        )
+        await self._update_task_completed_with_retry(task.id, result)
+        await self._send_notifications_safe(task, result, transcript_fallback=True)
+        return True
 
     def _extract_language(self, filepath: Path) -> str:
         """
@@ -1327,6 +1225,8 @@ class DownloadWorker:
                     # 兜底为 None，与 reused=True 场景的语义保持一致
                     audio_downloader=result.get("audio_downloader"),
                     transcript_downloader=result.get("transcript_downloader"),
+                    partial_success=result.get("failure_details") is not None,
+                    failure_details=result.get("failure_details"),
                 )
                 return  # 成功，直接返回
             except Exception as e:
@@ -1347,7 +1247,9 @@ class DownloadWorker:
         )
         raise last_error  # type: ignore[misc]
 
-    async def _send_notifications_safe(self, task: Task, result: dict) -> None:
+    async def _send_notifications_safe(
+        self, task: Task, result: dict, *, transcript_fallback: bool = False,
+    ) -> None:
         """
         Send notifications safely without affecting task completion.
 
@@ -1364,7 +1266,7 @@ class DownloadWorker:
                 try:
                     downloader = result.get("downloader")
                     await self.notify_service.notify_completed(
-                        task_updated, downloader=downloader
+                        task_updated, downloader=downloader, transcript_fallback=transcript_fallback,
                     )
                 except Exception as e:
                     logger.error(
@@ -1612,32 +1514,20 @@ class DownloadWorker:
         Args:
             error: 下载器错误
         """
-        if error.http_status_code != 403:
+        signal = max(
+            (a for a in error.attempts or [error.as_attempt()]
+             if a.downloader in {"ytdlp", "cdp"} and a.http_status_code == 403
+             and a.operation in {"audio", "mixed", "transcript"}),
+            key=lambda a: a.operation == "transcript",
+            default=None,
+        )
+        if signal is None:
             return
 
-        operation = getattr(error, "operation", None)
-
-        if operation == "audio" or operation == "mixed":
-            # 音频相关的 403 → 音频熔断
-            await self.ip_ban_breaker.trigger_audio_ban(
-                reason=f"{error.downloader}: {error.message}"
-            )
-            await self.notify_service.send_ip_ban_notification(
-                level="audio",
-                reason=error.message,
-            )
-
-        elif operation == "transcript":
-            # 字幕 403 → 全局熔断（更严重）
-            await self.ip_ban_breaker.trigger_full_ban(
-                reason=f"{error.downloader}: {error.message}"
-            )
-            await self.notify_service.send_ip_ban_notification(
-                level="full",
-                reason=error.message,
-            )
+        reason = f"{signal.downloader}: {signal.operation} HTTP 403"
+        if signal.operation == "transcript":
+            await self.ip_ban_breaker.trigger_full_ban(reason=reason)
+            await self.notify_service.send_ip_ban_notification(level="full", reason=reason)
         else:
-            # 未知操作，保守处理 → 音频熔断
-            await self.ip_ban_breaker.trigger_audio_ban(
-                reason=f"{error.downloader}: {error.message}"
-            )
+            await self.ip_ban_breaker.trigger_audio_ban(reason=reason)
+            await self.notify_service.send_ip_ban_notification(level="audio", reason=reason)

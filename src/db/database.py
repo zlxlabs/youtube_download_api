@@ -1175,6 +1175,8 @@ class Database:
         reused_transcript: bool = False,
         audio_downloader: Optional[str] = None,
         transcript_downloader: Optional[str] = None,
+        partial_success: bool = False,
+        failure_details: Optional[str] = None,
     ) -> None:
         """
         Update task as completed with file references.
@@ -1198,7 +1200,7 @@ class Database:
                 SET status = ?, audio_file_id = ?, transcript_file_id = ?,
                     reused_audio = ?, reused_transcript = ?,
                     audio_downloader = ?, transcript_downloader = ?,
-                    completed_at = ?
+                    partial_success = ?, failure_details = ?, completed_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -1209,6 +1211,8 @@ class Database:
                     1 if reused_transcript else 0,
                     audio_downloader,
                     transcript_downloader,
+                    int(partial_success),
+                    failure_details,
                     now,
                     task_id,
                 ),

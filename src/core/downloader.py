@@ -133,6 +133,7 @@ class DownloadResult:
     video_info: VideoInfo
     audio_path: Optional[Path] = None  # May be None for transcript_only mode
     transcript_path: Optional[Path] = None
+    has_transcript: Optional[bool] = None  # None: 探测或获取未成功
 
 
 @dataclass
@@ -422,13 +423,16 @@ class YouTubeDownloader:
                 raise DownloadCancelledError("Download cancelled after audio download")
 
             # Step 2: Fetch subtitle via TikHub API (non-blocking, failure doesn't affect audio)
+            has_transcript: Optional[bool]
             try:
                 transcript_path = await self._fetch_subtitle_via_tikhub(
                     audio_result.raw_info, output_dir, audio_result.video_id,
                 )
+                has_transcript = transcript_path is not None
             except Exception as e:
                 logger.warning(f"Failed to fetch subtitle via TikHub: {e}")
                 transcript_path = None
+                has_transcript = None
 
             logger.info(f"Download completed: {audio_result.video_id}")
             logger.info(f"Audio: {audio_result.audio_path}")
@@ -438,6 +442,7 @@ class YouTubeDownloader:
                 video_info=audio_result.video_info,
                 audio_path=audio_result.audio_path,
                 transcript_path=transcript_path,
+                has_transcript=has_transcript,
             )
 
         except DownloadCancelledError:
@@ -881,6 +886,7 @@ class YouTubeDownloader:
             ),
             audio_path=output_dir / "test.m4a",
             transcript_path=output_dir / "test.en.srt",
+            has_transcript=True,
         )
 
 

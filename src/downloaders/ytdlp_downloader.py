@@ -15,7 +15,7 @@ from src.core.downloader import (
 )
 from src.db.models import ErrorCode, VideoInfo
 from src.downloaders.base import BaseDownloader
-from src.downloaders.exceptions import DownloaderError
+from src.downloaders.exceptions import DownloaderAttempt, DownloaderError
 from src.downloaders.models import (
     CONTENT_LEVEL_ERROR_CODES,
     DownloaderResult,
@@ -135,7 +135,7 @@ class YtdlpDownloader(BaseDownloader):
                     video_metadata=video_metadata,
                     audio_path=result.audio_path,
                     transcript_path=result.transcript_path,
-                    has_transcript=bool(result.transcript_path),
+                    has_transcript=result.has_transcript,
                 )
 
             else:
@@ -166,8 +166,6 @@ class YtdlpDownloader(BaseDownloader):
             video_errors = {
                 ErrorCode.VIDEO_UNAVAILABLE,
                 ErrorCode.VIDEO_PRIVATE,
-                ErrorCode.VIDEO_REGION_BLOCKED,
-                ErrorCode.VIDEO_AGE_RESTRICTED,
                 ErrorCode.VIDEO_LIVE_STREAM,
             }
             stop_fallback = http_status == 403 or e.error_code in video_errors
@@ -212,14 +210,6 @@ class YtdlpDownloader(BaseDownloader):
 
         尝试下载音频和字幕，至少一个成功即返回部分成功结果。
         """
-        video_metadata = None
-        audio_path = None
-        transcript_path = None
-        audio_error = None
-        audio_error_code = None
-        transcript_error = None
-        transcript_error_code = None
-
         # 第一步：调用完整下载（包含音频和字幕）
         try:
             result = await self._downloader.download(
@@ -239,7 +229,7 @@ class YtdlpDownloader(BaseDownloader):
                 video_metadata=video_metadata,
                 audio_path=audio_path,
                 transcript_path=transcript_path,
-                has_transcript=bool(transcript_path),
+                has_transcript=result.has_transcript,
             )
 
         except DownloadCancelledError:
@@ -252,9 +242,6 @@ class YtdlpDownloader(BaseDownloader):
             detail = e.message or type(e).__name__
             audio_error = f"{e.error_code.value}: {detail}"
             audio_error_code = e.error_code.value
-
-            if http_status == 403:
-                audio_error = f"IP_BANNED_403: {detail}"
 
             logger.warning(
                 f"[ytdlp] Full download failed: {audio_error}, "
@@ -281,7 +268,7 @@ class YtdlpDownloader(BaseDownloader):
                         downloader=self.name,
                         http_status_code=http_status,
                         stop_fallback=(http_status == 403),
-                        operation="mixed",
+                        operation="audio",
                         transcript_confirmed_absent=(transcript_result.has_transcript is False),
                     ) from e
 
@@ -302,7 +289,7 @@ class YtdlpDownloader(BaseDownloader):
                         "audio": {
                             "requested": True,
                             "success": False,
-                            "error": audio_error,
+                            "http_status_code": http_status,
                             "error_code": audio_error_code,
                         },
                         "transcript": {
@@ -317,20 +304,27 @@ class YtdlpDownloader(BaseDownloader):
                 # 字幕也失败
                 transcript_detail = transcript_err.message or type(transcript_err).__name__
                 transcript_error = f"{transcript_err.error_code.value}: {transcript_detail}"
-                transcript_error_code = transcript_err.error_code.value
-
                 logger.error(
                     f"[ytdlp] Both audio and transcript failed: "
                     f"audio={audio_error}, transcript={transcript_error}"
                 )
 
-                # 完全失败
+                transcript_status = transcript_err.http_status_code
+                use_transcript_status = transcript_status == 403 or http_status is None
                 raise DownloaderError(
                     message=f"Both failed - Audio: {audio_error}; Transcript: {transcript_error}",
                     error_code=ErrorCode.DOWNLOAD_FAILED,
                     downloader=self.name,
-                    stop_fallback=(http_status == 403),
-                    operation="mixed",
+                    http_status_code=transcript_status if use_transcript_status else http_status,
+                    stop_fallback=(http_status == 403 or transcript_status == 403),
+                    operation="transcript" if use_transcript_status else "audio",
+                    attempts=[
+                        DownloaderAttempt(self.name, audio_error_code, detail, "audio", http_status),
+                        DownloaderAttempt(
+                            self.name, transcript_err.error_code.value, transcript_detail,
+                            "transcript", transcript_status,
+                        ),
+                    ],
                 ) from e
 
     def should_retry(self, error: Exception) -> bool:

@@ -21,6 +21,7 @@ from src.api.schemas import (
 from src.db.database import Database
 from src.db.models import CallbackStatus, Task, TaskStatus
 from src.services.files_view import build_files_response
+from src.services.task_service import build_task_result
 from src.utils.logger import logger
 
 if TYPE_CHECKING:
@@ -297,6 +298,7 @@ class CallbackService:
             status=task.status,
             video_id=task.video_id,
             expires_at=expires_at,
+            result=build_task_result(task),
         )
 
         # Add video info for completed tasks

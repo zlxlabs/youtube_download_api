@@ -257,6 +257,7 @@ class CallbackPayload(BaseModel):
     files: Optional[FilesResponse] = None
     error: Optional[ErrorInfoResponse] = None
     expires_at: Optional[datetime] = None
+    result: Optional[ResultInfoResponse] = None
 
 
 # ==================== Error Response Schemas ====================

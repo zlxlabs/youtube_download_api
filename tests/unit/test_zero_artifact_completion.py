@@ -31,7 +31,7 @@ async def test_ytdlp_mixed_no_transcript_raises_with_audio_error(tmp_path: Path)
 
     assert exc.value.error_code == ErrorCode.NETWORK_ERROR
     assert exc.value.transcript_confirmed_absent is True
-    assert exc.value.operation == "mixed"
+    assert exc.value.operation == "audio"
 
 
 @pytest.mark.asyncio
@@ -73,14 +73,14 @@ async def test_empty_result_from_all_downloaders_fails(tmp_path: Path) -> None:
     settings.transcript_only_priority = "ytdlp,tikhub"
     manager = DownloaderManager(settings)
     downloaders = [MagicMock(), MagicMock()]
-    for item in downloaders:
-        item.name = "fake"
+    for name, item in zip(("ytdlp", "tikhub"), downloaders):
+        item.name = name
         item.supports_resource_download = True
         item.should_retry.return_value = False
         item.should_trigger_circuit_breaker.return_value = False
         item.download_resources = AsyncMock(
             return_value=DownloaderResult(
-                success=True, downloader="fake", video_metadata=VideoMetadata(video_id="v")
+                success=True, downloader=name, video_metadata=VideoMetadata(video_id="v")
             )
         )
     manager.downloaders = downloaders

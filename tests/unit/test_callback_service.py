@@ -118,7 +118,17 @@ async def test_documented_webhook_wire_payload(callback_service, monkeypatch, ta
     async_client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: async_client(transport=httpx.MockTransport(receive), **kw))
     assert await callback_service.send_callback(task)
-    assert received == [json.loads(example.group(1))]
+    documented = json.loads(example.group(1))
+    # result 是新增的可选字段；既有文档中的所有字段仍需逐字匹配。
+    documented["result"] = {
+        "has_transcript": True,
+        "audio_fallback": False,
+        "reused_audio": False,
+        "reused_transcript": False,
+        "partial_success": False,
+        "failure_details": None,
+    } if task_status == TaskStatus.COMPLETED else None
+    assert received == [documented]
 
 
 class TestSendCallbackSuccess:
