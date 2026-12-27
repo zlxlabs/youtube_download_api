@@ -220,13 +220,13 @@ class ManualUploadService:
         if not video_resource or video_resource.video_info is None:
             metadata = await self.downloader_manager.get_metadata(video_url, video_id)
             if metadata:
-                auto_metadata = self._dict_to_video_info(metadata)
-                if self._has_metadata(auto_metadata):
+                fetched_metadata = self._dict_to_video_info(metadata)
+                if self._has_metadata(fetched_metadata):
                     # Trusted metadata is useful even when the upload later fails.
                     async with self.db.transaction():
                         video_resource = await self.db.get_or_create_video_resource(video_id)
                         if video_resource.video_info is None:
-                            await self.db.update_video_resource(video_id, video_info=auto_metadata)
+                            await self.db.update_video_resource(video_id, video_info=fetched_metadata)
 
         temp_dir = Path(tempfile.mkdtemp(prefix="manual_upload_"))
         try:
