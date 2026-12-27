@@ -515,8 +515,10 @@ class DownloadWorker:
                             if not await self.db.transition_pending_task(
                                 task.id, TaskStatus.DOWNLOADING, started_at=claim_at,
                             ):
+                                self.task_service.forget_in_flight(task.id)
                                 candidate, claim_at = None, None
                                 continue
+                            self.task_service.forget_in_flight(task.id)
 
                             self.downloader_manager.reset_cancel_all()
                             decision = await self._check_ip_ban_and_decide(task)
@@ -524,6 +526,7 @@ class DownloadWorker:
                                 break
 
                             await self.db.release_task_claim(task.id, claim_at)
+                            self.task_service.remember_in_flight(entry)
 
                         deferred_tasks.append(entry)
                         candidate, claim_at = None, None

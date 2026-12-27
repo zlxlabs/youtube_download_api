@@ -96,13 +96,23 @@ class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
     def __init__(self) -> None:
         super().__init__()
         self._discard_watchers: list[set[str]] = []
+        self._in_flight_entries: list[QueueEntry] = []
 
     def position(self, task_id: str) -> int | None:
-        """1-based rank computed from the in-memory heap snapshot."""
-        entry = next((item for item in self._queue if item[2] == task_id), None)
+        """1-based rank computed from the heap and popped-but-unclaimed entries."""
+        snapshot = [*self._queue, *self._in_flight_entries]
+        entry = next((item for item in snapshot if item[2] == task_id), None)
         if entry is None:
             return None
-        return 1 + sum(1 for item in self._queue if item < entry)
+        return 1 + sum(1 for item in snapshot if item < entry)
+
+    def add_in_flight(self, entry: QueueEntry) -> None:
+        self._in_flight_entries.append(entry)
+
+    def remove_in_flight(self, task_id: str) -> None:
+        self._in_flight_entries = [
+            entry for entry in self._in_flight_entries if entry[2] != task_id
+        ]
 
     @contextmanager
     def track_discards(self) -> Iterator[set[str]]:
@@ -115,10 +125,13 @@ class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
                 if active is watcher:
                     del self._discard_watchers[index]
                     break
+            if not self._discard_watchers:
+                self._in_flight_entries.clear()
 
     def discard(self, task_id: str) -> None:
         for watcher in self._discard_watchers:
             watcher.add(task_id)
+        self.remove_in_flight(task_id)
         remaining = [entry for entry in self._queue if entry[2] != task_id]
         removed = len(self._queue) - len(remaining)
         if removed:
@@ -130,6 +143,7 @@ class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
     def requeue_many_nowait(self, entries: Iterable[QueueEntry]) -> None:
         """Put a whole batch back without suspending, skipping tasks cancelled meanwhile."""
         for entry in entries:
+            self.remove_in_flight(entry[2])
             if not any(entry[2] in watcher for watcher in self._discard_watchers):
                 self.put_nowait(entry)
 
@@ -708,12 +722,21 @@ class TaskService:
         seq = next(self._queue_sequence) if sequence is None else sequence
         self._task_queue.put_nowait((priority, seq, task_id))
 
-    async def requeue_task(self, task_id: str, priority: int, sequence: int | None = None) -> None:
+    async def requeue_task(
+        self, task_id: str, priority: int | None = None, sequence: int | None = None
+    ) -> None:
         # Serialize re-queueing with cancellation, including when a retry timer expires.
         async with self._queue_updates:
-            task = await self.db.get_task(task_id)
-            if task and task.status == TaskStatus.PENDING:
-                self._enqueue(task_id, priority, sequence)
+            if priority is None:
+                task = await self.db.get_task(task_id)
+                if not task or task.status != TaskStatus.PENDING:
+                    return
+                priority = calculate_queue_priority(
+                    user_priority=task.priority,
+                    include_audio=task.include_audio,
+                    include_transcript=task.include_transcript,
+                )
+            self._enqueue(task_id, priority, sequence)
 
     def requeue_many_nowait(self, entries: Iterable[QueueEntry]) -> None:
         # A row cancelled while out of the heap is skipped when popped.
@@ -722,6 +745,14 @@ class TaskService:
     def track_scan_cancellations(self) -> AbstractContextManager[set[str]]:
         """Record tasks cancelled while a scan holds them outside the heap."""
         return self._task_queue.track_discards()
+
+    def forget_in_flight(self, task_id: str) -> None:
+        """Stop counting a task that was popped from the queue as unclaimed."""
+        self._task_queue.remove_in_flight(task_id)
+
+    def remember_in_flight(self, entry: QueueEntry) -> None:
+        """Count a released task as popped pending work until it is requeued."""
+        self._task_queue.add_in_flight(entry)
 
     async def get_next_task(self) -> Optional[Task]:
         item = await self.dequeue_task()
@@ -740,6 +771,7 @@ class TaskService:
                 except (TimeoutError, asyncio.QueueEmpty):
                     return None
                 self._task_queue.task_done()
+                self._task_queue.add_in_flight(entry)
                 try:
                     task = await self.db.get_task(entry[2])
                 except BaseException:
@@ -748,6 +780,7 @@ class TaskService:
                     raise
                 if task and task.status == TaskStatus.PENDING:
                     return task, entry
+                self._task_queue.remove_in_flight(entry[2])
 
     # 恢复 pending 任务时每批拉取的数量。
     # 历史 bug：曾经硬编码 get_pending_tasks(limit=100) 单次拉取，堆积超过

@@ -185,6 +185,12 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
     conflict_started = asyncio.Event()
     release_cache = asyncio.Event()
     execute = db.execute
+    fetchall = db._fetchall
+
+    async def observe_read(sql, params=()):
+        if "video000456" in params:
+            conflict_started.set()
+        return await fetchall(sql, params)
 
     async def pause_after_cache_insert(sql, params=()):
         if "video000456" in params:
@@ -195,6 +201,7 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
             await release_cache.wait()
         return cursor
 
+    monkeypatch.setattr(db, "_fetchall", observe_read)
     monkeypatch.setattr(db, "execute", pause_after_cache_insert)
     async with asyncio.timeout(5), asyncio.TaskGroup() as requests:
         cached_request = requests.create_task(client.post("/api/v1/tasks", json={

@@ -359,6 +359,112 @@ async def test_manual_publish_with_cached_metadata_writes_explicit_empty_marking
     await manager.close()
 
 
+def test_manual_zero_duration_and_view_count_override_auto_metadata():
+    merged = ManualUploadService._merge_metadata(
+        VideoInfo(title="Auto", duration=99, view_count=100),
+        {"duration": 0, "view_count": 0},
+    )
+    assert (merged.duration, merged.view_count) == (0, 0)
+    assert merged.title == "Auto"
+
+
+async def test_cancellation_during_commit_still_commits_transaction(test_db, monkeypatch):
+    connection = test_db._connection
+    assert connection is not None
+    commit_started, allow_commit = asyncio.Event(), asyncio.Event()
+    original_commit = connection.commit
+
+    async def gated_commit():
+        commit_started.set()
+        await allow_commit.wait()
+        await original_commit()
+
+    async def writer():
+        async with test_db.transaction():
+            await test_db.execute(
+                "INSERT INTO video_resources (video_id, video_info) VALUES ('committed', '{}')"
+            )
+
+    monkeypatch.setattr(connection, "commit", gated_commit)
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(writer())
+        await commit_started.wait()
+        task.cancel()
+        allow_commit.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert await test_db.get_video_resource("committed") is not None
+
+
+@pytest.mark.parametrize("fetch_kind", ["fetchone", "fetchall"])
+async def test_read_cursor_consumption_holds_write_lock(test_db, monkeypatch, fetch_kind):
+    await test_db.get_or_create_video_resource(VIDEO)
+    connection = test_db._connection
+    assert connection is not None
+    original_execute = connection.execute
+    entered, release = asyncio.Event(), asyncio.Event()
+    lock_held: list[bool] = []
+
+    class CursorProxy:
+        def __init__(self, cursor):
+            self._cursor = cursor
+
+        async def fetchone(self):
+            lock_held.append(test_db._write_lock.locked())
+            entered.set()
+            await release.wait()
+            return await self._cursor.fetchone()
+
+        async def fetchall(self):
+            lock_held.append(test_db._write_lock.locked())
+            entered.set()
+            await release.wait()
+            return await self._cursor.fetchall()
+
+    async def gated_execute(sql, params=()):
+        cursor = await original_execute(sql, params)
+        if sql.strip().startswith("SELECT * FROM video_resources"):
+            return CursorProxy(cursor)
+        return cursor
+
+    monkeypatch.setattr(connection, "execute", gated_execute)
+    if fetch_kind == "fetchone":
+        async def read():
+            return await test_db.get_video_resource(VIDEO)
+    else:
+        async def read():
+            return await test_db._fetchall(
+                "SELECT * FROM video_resources WHERE video_id = ?", (VIDEO,)
+            )
+
+    writer_started, writer_entered = asyncio.Event(), asyncio.Event()
+
+    async def writer():
+        writer_started.set()
+        async with test_db.transaction():
+            writer_entered.set()
+            await test_db.execute(
+                "UPDATE video_resources SET has_native_transcript = 1 WHERE video_id = ?",
+                (VIDEO,),
+            )
+
+    async with asyncio.timeout(5):
+        reader = asyncio.create_task(read())
+        await entered.wait()
+        assert lock_held == [True]
+        competing = asyncio.create_task(writer())
+        await writer_started.wait()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(writer_entered.wait(), timeout=0.1)
+        release.set()
+        assert await reader is not None
+        await competing
+
+    assert writer_entered.is_set()
+    assert lock_held == [True]
+
+
 def _copy(input_file, output_dir):
     output = output_dir / "converted.m4a"
     output.write_bytes(input_file.read_bytes())

@@ -423,3 +423,72 @@ async def test_cancel_during_worker_deferred_scan_is_not_requeued(queue_app, mon
 
     # The deferred cancelled entry was watched and is skipped when the batch returns.
     assert [entry[2] for entry in tasks._task_queue._queue] == [second.task_id]
+
+
+async def test_queue_position_counts_in_flight_during_dispatch(queue_app, monkeypatch):
+    client, tasks, callbacks, _ = queue_app
+    worker = DownloadWorker(tasks.db, tasks.settings, tasks, tasks.file_service, callbacks, Mock(),
+                            downloader_manager=Mock())
+    first = await tasks.create_task(CreateTaskRequest(**request(1)))
+    second = await tasks.create_task(CreateTaskRequest(**request(2)))
+    reading, allow_read = asyncio.Event(), asyncio.Event()
+    get_task = tasks.db.get_task
+    first_reads = 0
+
+    async def gated_read(task_id):
+        nonlocal first_reads
+        if task_id == first.task_id and first_reads == 0:
+            first_reads += 1
+            reading.set()
+            await allow_read.wait()
+        return await get_task(task_id)
+
+    async def position(task_id):
+        response = await client.get(f"/api/v1/tasks/{task_id}")
+        assert response.status_code == 200
+        return response.json()["position"]
+
+    monkeypatch.setattr(tasks.db, "get_task", gated_read)
+    async with asyncio.timeout(5):
+        dispatch = asyncio.create_task(worker._get_executable_task())
+        await reading.wait()
+        assert await position(first.task_id) == 1
+        assert await position(second.task_id) == 2
+        allow_read.set()
+        picked, decision = await dispatch
+
+    assert picked.id == first.task_id and decision is None
+    assert (await tasks.db.get_task(first.task_id)).status == TaskStatus.DOWNLOADING
+    assert await position(second.task_id) == 1
+    assert tasks._task_queue._in_flight_entries == []
+
+
+async def test_retry_requeue_with_priority_does_not_read_task(queue_app, monkeypatch):
+    _, tasks, _, _ = queue_app
+    task = await tasks.create_task(CreateTaskRequest(**request(1)))
+    dequeued = await tasks.dequeue_task(wait=False)
+    assert dequeued is not None and dequeued[0].id == task.task_id
+
+    get_task = tasks.db.get_task
+
+    async def failing_read(task_id):
+        raise RuntimeError("transient read failure")
+
+    monkeypatch.setattr(tasks.db, "get_task", failing_read)
+    await tasks.requeue_task(task.task_id, RETRY_QUEUE_PRIORITY)
+    monkeypatch.setattr(tasks.db, "get_task", get_task)
+
+    requeued = await tasks.dequeue_task(wait=False)
+    assert requeued is not None
+    assert (requeued[0].id, requeued[1][0]) == (task.task_id, RETRY_QUEUE_PRIORITY)
+
+
+async def test_requeue_without_priority_reads_and_computes_queue_priority(queue_app):
+    _, tasks, _, _ = queue_app
+    task = await tasks.create_task(CreateTaskRequest(**request(1)))
+    assert await tasks.dequeue_task(wait=False) is not None
+
+    await tasks.requeue_task(task.task_id)
+    requeued = await tasks.dequeue_task(wait=False)
+    assert requeued is not None and requeued[0].id == task.task_id
+    assert requeued[1][0] == 2
