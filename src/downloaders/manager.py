@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import AbstractSet, Any, Dict, List, Optional
 
@@ -16,7 +17,9 @@ from src.db.models import ErrorCode
 from src.downloaders.base import BaseDownloader
 from src.downloaders.cdp import CDPDownloader
 from src.downloaders.circuit_breaker import CircuitBreaker, CircuitBreakerOpen
-from src.downloaders.exceptions import AllDownloadersFailed, DownloaderAttempt, DownloaderError
+from src.downloaders.exceptions import (
+    AllDownloadersFailed, DownloaderAttempt, DownloaderError, DownloaderNotAvailable,
+)
 from src.downloaders.models import CONTENT_LEVEL_ERROR_CODES, DownloaderResult, VideoMetadata
 from src.downloaders.tikhub_downloader import TikHubDownloader
 from src.downloaders.youtube_data_api_downloader import YoutubeDataApiDownloader
@@ -358,7 +361,9 @@ class DownloaderManager:
         # 按优先级顺序构建下载器列表
         # 注意：只包含已初始化且可用的下载器
         prioritized: List[BaseDownloader] = []
-        downloader_map = {d.name: d for d in self.downloaders}
+        downloader_map = {
+            d.name: d for d in self.downloaders if d.supports_resource_download and d.is_available
+        }
 
         for name in priority_names:
             if name in downloader_map:
@@ -369,11 +374,7 @@ class DownloaderManager:
                 )
 
         if not prioritized:
-            logger.warning(
-                f"No available downloaders for scenario '{scenario}' with priority '{priority_str}', "
-                f"falling back to all available downloaders"
-            )
-            prioritized = [d for d in self.downloaders if d.supports_resource_download]
+            raise DownloaderNotAvailable(scenario, f"no resource downloader available in '{priority_str}'")
 
         logger.debug(
             f"[Scenario: {scenario}] Prioritized downloaders: {[d.name for d in prioritized]}"
@@ -418,6 +419,8 @@ class DownloaderManager:
             AllDownloadersFailed: 所有下载器都失败
             DownloadCancelledError: 下载被取消
         """
+        prioritized_downloaders = self._get_prioritized_downloaders(include_audio, include_transcript)
+        operation = "audio" if include_audio else "transcript"
         errors: List[str] = []
         # 结构化的每次下载器尝试记录（下载器名/错误码/消息），随 errors 同步收集，
         # 失败时一并传给 AllDownloadersFailed，供 worker 序列化写入 failure_details。
@@ -430,9 +433,10 @@ class DownloaderManager:
         metadata_dict = await self.get_metadata(video_url, video_id)
 
         if metadata_dict:
+            metadata_title = metadata_dict.get("title") or "N/A"
             logger.info(
                 f"✓ Metadata fetched before download: {video_id} "
-                f"(title: {metadata_dict.get('title', 'N/A')[:50]})"
+                f"(title: {metadata_title[:50]})"
             )
 
             # 检查是否为未开始的直播/预约直播/正在直播，提前拒绝下载
@@ -480,18 +484,7 @@ class DownloaderManager:
             )
             base_metadata = None
 
-        # 2. 根据场景获取优先级排序后的下载器列表
-        prioritized_downloaders = self._get_prioritized_downloaders(include_audio, include_transcript)
-
         for downloader in prioritized_downloaders:
-            # 跳过不支持资源下载的下载器（如 YouTube Data API v3）
-            if not downloader.supports_resource_download:
-                logger.debug(
-                    f"Skipping {downloader.name} - does not support resource downloads "
-                    f"(metadata-only downloader)"
-                )
-                continue
-
             circuit_breaker = self.circuit_breakers.get(downloader.name)
 
             try:
@@ -556,6 +549,7 @@ class DownloaderManager:
                         downloader=downloader.name,
                         error_code="CIRCUIT_BREAKER_OPEN",
                         message="Circuit breaker open",
+                        operation=operation,
                     )
                 )
                 continue
@@ -571,13 +565,11 @@ class DownloaderManager:
                     f"✗ {downloader.name} failed after retries: {e.error_code.value} - {e.message}"
                 )
                 errors.append(f"{downloader.name}: {e.message}")
-                attempts.append(
-                    DownloaderAttempt(
-                        downloader=downloader.name,
-                        error_code=e.error_code.value,
-                        message=e.message,
-                    )
-                )
+                primary_attempt = e.as_attempt(downloader=downloader.name, operation=operation)
+                if e.attempts:
+                    attempts.extend(replace(a, downloader=downloader.name) for a in e.attempts)
+                else:
+                    attempts.append(primary_attempt)
                 last_error = e
 
                 # 记录统计
@@ -608,7 +600,8 @@ class DownloaderManager:
                     # 直接抛出异常，不再尝试其他下载器
                     # 保留原始错误码（如 VIDEO_LIVE_STREAM），避免降级为 DOWNLOAD_FAILED
                     raise AllDownloadersFailed(
-                        errors, error_code=e.error_code, attempts=attempts
+                        errors, error_code=e.error_code, attempts=attempts,
+                        primary_attempt=primary_attempt,
                     )
 
                 # 继续尝试下一个下载器（降级）
@@ -625,6 +618,7 @@ class DownloaderManager:
                         downloader=downloader.name,
                         error_code="UNKNOWN_ERROR",
                         message=str(e),
+                        operation=operation,
                     )
                 )
                 last_error = e

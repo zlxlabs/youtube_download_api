@@ -297,6 +297,7 @@ class TestProbeFailureExistingSemantics(object):
         db.save_ip_ban_state.reset_mock()
         db.append_ip_ban_history.reset_mock()
 
+        ban_started = worker.ip_ban_breaker.banned_at
         task = _make_task("probe-fail", include_audio=True, include_transcript=False)
         worker.task_service.get_next_task = AsyncMock(return_value=task)
         worker.db.get_task = AsyncMock(return_value=task)
@@ -315,6 +316,9 @@ class TestProbeFailureExistingSemantics(object):
             await worker._process_next_task()
 
         assert worker.ip_ban_breaker.get_current_level() == IPBanLevel.AUDIO_BANNED
+        assert worker.ip_ban_breaker.banned_at == ban_started
+        assert worker.ip_ban_breaker.last_attempt_at is not None
+        assert worker.ip_ban_breaker.failed_attempts == 1
         worker.notify_service.send_ip_ban_notification.assert_called_once()
 
 
@@ -435,7 +439,7 @@ class TestFullyBannedNoNativeCaptionIsNotMisreadAsStillBanned:
 
     @pytest.mark.asyncio
     async def test_fully_banned_probe_hits_video_without_captions_downgrades_not_extends(
-        self, ban_settings: Settings
+        self, ban_settings: Settings, tmp_path: Path
     ) -> None:
         """
         FULLY_BANNED + 字幕探测任务命中"视频本身没有原生字幕" + audio_fallback
@@ -469,12 +473,14 @@ class TestFullyBannedNoNativeCaptionIsNotMisreadAsStillBanned:
             transcript_path=None,
             has_transcript=False,
         )
-        # 第二次调用：audio_fallback 二次下载音频成功。
+        # 第二次调用：audio_fallback 二次下载音频成功，必须实际有文件可交付。
+        audio_path = tmp_path / "audio-fallback.m4a"
+        audio_path.write_bytes(b"audio fixture")
         audio_fallback_result = DownloaderResult(
             success=True,
             downloader="ytdlp",
             video_metadata=VideoMetadata(video_id=task.video_id, title="NoCaption"),
-            audio_path=Path("/tmp/fake-audio-fallback.m4a"),
+            audio_path=audio_path,
             transcript_path=None,
             has_transcript=False,
         )
@@ -488,6 +494,9 @@ class TestFullyBannedNoNativeCaptionIsNotMisreadAsStillBanned:
 
         # 任务必须正常 completed（不是失败重试路径）。
         db.update_task_completed.assert_called_once()
+        completion = db.update_task_completed.call_args.kwargs
+        assert completion["audio_file_id"] == "file-id"
+        assert completion["partial_success"] is True
 
         assert worker.ip_ban_breaker.get_current_level() == IPBanLevel.AUDIO_BANNED, (
             "无字幕视频的成功探测必须被识别为'请求本身成功'，按既有语义降级到 "

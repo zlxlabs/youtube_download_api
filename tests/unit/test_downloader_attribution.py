@@ -291,7 +291,7 @@ class TestTranscriptFallbackAttribution:
             )
         )
 
-        success = await worker._try_transcript_fallback(task)
+        success = await worker._try_transcript_fallback(task, ErrorCode.DOWNLOAD_FAILED)
         assert success is True
 
         saved = await test_db.get_task("tf-task-1")
@@ -334,7 +334,7 @@ class TestTranscriptFallbackAttribution:
 
         worker = self._make_worker(test_db, test_settings, file_service)
 
-        success = await worker._try_transcript_fallback(task)
+        success = await worker._try_transcript_fallback(task, ErrorCode.DOWNLOAD_FAILED)
         assert success is True
 
         saved = await test_db.get_task("tf-task-2")
@@ -412,7 +412,8 @@ class TestFailureDetailsPersistence:
         assert parsed[0] == {
             "downloader": "cdp",
             "error_code": "CDP_NO_COOKIES",
-            "message": "no cookies exported",
+            "operation": None,
+            "http_status_code": None,
         }
         assert parsed[1]["downloader"] == "ytdlp"
         assert parsed[1]["error_code"] == "CDP_NSIG_FAILED"
@@ -483,11 +484,11 @@ class TestFailureDetailsPersistence:
 
         parsed = json.loads(saved.failure_details)
         assert parsed == [
-            {"downloader": "ytdlp", "error_code": "VIDEO_PRIVATE", "message": "Video is private"}
+            {"downloader": "ytdlp", "error_code": "VIDEO_PRIVATE", "operation": None, "http_status_code": None}
         ]
 
     @pytest.mark.asyncio
-    async def test_failure_message_truncated_to_200_chars(self, test_db: Database):
+    async def test_failure_details_exclude_raw_message(self, test_db: Database):
         task = Task(
             id="fail-task-4",
             video_id="fail_video_4",
@@ -516,4 +517,8 @@ class TestFailureDetailsPersistence:
         saved = await test_db.get_task("fail-task-4")
         assert saved is not None
         parsed = json.loads(saved.failure_details)
-        assert len(parsed[0]["message"]) == 200
+        assert long_message not in saved.failure_details
+        assert parsed == [{
+            "downloader": "cdp", "error_code": "CDP_DOWNLOAD_FAILED",
+            "operation": None, "http_status_code": None,
+        }]

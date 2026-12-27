@@ -21,6 +21,7 @@ from src.api.schemas import (
 from src.db.database import Database
 from src.db.models import CallbackStatus, Task, TaskStatus
 from src.services.files_view import build_files_response
+from src.services.task_service import build_task_result
 from src.utils.logger import logger
 
 if TYPE_CHECKING:
@@ -231,7 +232,9 @@ class CallbackService:
         Raises:
             httpx.HTTPError: If request fails.
         """
-        body = payload.model_dump_json()
+        # 只扩展部分成功的载荷；普通完成/失败保留文档定义的键和 null 值。
+        include_result = payload.result is not None and payload.result.partial_success
+        body = payload.model_dump_json(exclude=None if include_result else {"result"})
         timestamp = str(int(time.time()))
 
         headers = {
@@ -292,11 +295,15 @@ class CallbackService:
             if transcript_file and not expires_at:
                 expires_at = transcript_file.expires_at
 
+        # 为保持与 docs/guides/webhook-integration.md 既有完整完成/失败回调快照
+        # 完全向后兼容，_send_request 仅在 partial_success=True 时附加 result；
+        # 普通完成与失败载荷保持文档定义的顶层字段和 null。
         payload = CallbackPayload(
             task_id=task.id,
             status=task.status,
             video_id=task.video_id,
             expires_at=expires_at,
+            result=await build_task_result(task, self.file_service),
         )
 
         # Add video info for completed tasks

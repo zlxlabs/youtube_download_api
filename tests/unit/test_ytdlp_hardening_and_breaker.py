@@ -17,6 +17,7 @@ from src.downloaders.manager import DownloaderManager
 
 class _CDPDownloaderStub:
     name = "cdp"
+    is_available = True
     supports_resource_download = True
 
     def should_trigger_circuit_breaker(self, error: Exception) -> bool:

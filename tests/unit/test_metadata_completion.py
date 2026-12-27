@@ -2,7 +2,8 @@
 
 import pytest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from src.config import Settings
 from src.downloaders.manager import DownloaderManager
@@ -86,6 +87,7 @@ class TestMetadataCompletion:
         )
 
         manager = DownloaderManager(settings)
+        manager.downloaders = [SimpleNamespace(name="cdp", is_available=True, supports_resource_download=True)]
 
         # Mock get_metadata 返回完整元数据
         # 包含 live_broadcast_content 以避免触发二次刷新
@@ -142,6 +144,7 @@ class TestMetadataCompletion:
         )
 
         manager = DownloaderManager(settings)
+        manager.downloaders = [SimpleNamespace(name="cdp", is_available=True, supports_resource_download=True)]
 
         # Mock get_metadata 返回 None（失败）
         manager.get_metadata = AsyncMock(return_value=None)

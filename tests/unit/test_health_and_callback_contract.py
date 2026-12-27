@@ -9,11 +9,11 @@ import pytest
 from src.api import routes
 from src.config import Settings, get_settings
 from src.db.database import Database
-from src.db.models import CallbackStatus, ErrorCode, FileType, TaskStatus
+from src.db.models import CallbackStatus, ErrorCode, FileType, Task, TaskStatus
 from src.main import app
 from src.services.callback_service import CallbackService, verify_callback_signature
 from src.services.file_service import FileService
-from src.services.task_service import TaskService
+from src.services.task_service import TaskService, build_task_result
 
 VIDEO_ID = "video000123"
 VIDEO_URL = f"https://www.youtube.com/watch?v={VIDEO_ID}"
@@ -119,6 +119,83 @@ async def test_cached_request_sends_signed_webhook_without_queueing_download(web
             "format": "json", "bitrate": None, "language": "en",
         }},
     }
+
+
+@pytest.mark.parametrize("with_transcript", [False, True])
+async def test_audio_cache_hit_preserves_caption_availability_without_delivering_it(webhook_app, tmp_path, with_transcript):
+    client, db, files, _, callbacks, outbound = webhook_app
+    audio = tmp_path / "audio.m4a"
+    audio.write_bytes(b"audio")
+    await files.create_file_record(VIDEO_ID, FileType.AUDIO, audio, quality="128")
+    if with_transcript:
+        transcript = tmp_path / "captions.json"
+        transcript.write_bytes(b"[]")
+        await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
+
+    response = await client.post("/api/v1/tasks", json={
+        "video_url": VIDEO_URL, "include_transcript": False, "callback_url": CALLBACK_URL,
+    })
+    assert response.status_code == 201
+    created = response.json()
+    assert created["cache_hit"] and created["result"]["has_transcript"] is with_transcript
+    saved = await db.get_task(created["task_id"])
+    assert saved is not None and saved.transcript_file_id is None
+    payload = await callbacks._build_payload(saved)
+    polled = await client.get(f"/api/v1/tasks/{saved.id}")
+    assert polled.status_code == 200
+    assert payload.result.model_dump(mode="json") == polled.json()["result"] == created["result"]
+    assert payload.files.transcript is None
+    (delivery,) = outbound
+    wire = json.loads(delivery.content)
+    assert wire["files"]["audio"] is not None and wire["files"]["transcript"] is None
+    assert "result" not in wire
+
+
+async def test_cached_transcript_projection_skips_stale_first_record_without_writes(
+    webhook_app, tmp_path, monkeypatch,
+):
+    _, db, files, _, callbacks, _ = webhook_app
+    audio = tmp_path / "audio.m4a"
+    audio.write_bytes(b"audio")
+    audio_record = await files.create_file_record(VIDEO_ID, FileType.AUDIO, audio, quality="128")
+    stale_source = tmp_path / "stale.json"
+    stale_source.write_bytes(b"[]")
+    stale = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, stale_source, language="aa")
+    valid_source = tmp_path / "valid.json"
+    valid_source.write_bytes(b"[]")
+    valid = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, valid_source, language="en")
+    (files.data_dir / stale.filepath).unlink()
+    records = await db.get_files_by_video(VIDEO_ID)
+    transcripts = [record for record in records if record.file_type == FileType.TRANSCRIPT]
+    assert transcripts[0].id == stale.id
+
+    task = Task(
+        id="cached-stale-first", video_id=VIDEO_ID, video_url=VIDEO_URL,
+        status=TaskStatus.COMPLETED, include_audio=True, include_transcript=False,
+        audio_file_id=audio_record.id, reused_audio=True,
+    )
+    before_stale = await db.get_file(stale.id)
+    before_valid = await db.get_file(valid.id)
+    assert before_stale is not None and before_valid is not None
+    writes = []
+    execute = db.execute
+
+    async def record_writes(sql, params=()):
+        if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+            writes.append(sql)
+        return await execute(sql, params)
+
+    monkeypatch.setattr(db, "execute", record_writes)
+    projected = await build_task_result(task, files)
+    pushed = (await callbacks._build_payload(task)).result
+    assert projected is not None and pushed is not None
+    assert projected.has_transcript is True and pushed.has_transcript is True
+    assert writes == []
+    after_stale = await db.get_file(stale.id)
+    after_valid = await db.get_file(valid.id)
+    assert after_stale is not None and after_valid is not None
+    assert after_stale.last_accessed_at == before_stale.last_accessed_at
+    assert after_valid.last_accessed_at == before_valid.last_accessed_at
 
 
 @pytest.mark.parametrize("conflicting_field", ["callback_url", "callback_secret"])
