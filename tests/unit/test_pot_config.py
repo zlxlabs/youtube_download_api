@@ -16,6 +16,7 @@ from threading import Thread
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 
 # Fix Windows encoding
 if sys.platform == "win32":
@@ -184,6 +185,16 @@ def test_production_config_checker_defaults_missing_or_empty_pot_port(tmp_path: 
             get.assert_called_once_with(
                 "http://127.0.0.1:4416/ping", timeout=10.0, trust_env=False
             )
+
+
+def test_production_compose_publishes_pot_on_loopback_and_uses_env_file_timezone():
+    root = Path(__file__).resolve().parents[2]
+    path = root / "docker/docker-compose.prod.yml"
+    services = yaml.safe_load(path.read_text(encoding="utf-8"))["services"]
+    assert services["pot-provider"]["ports"] == ["127.0.0.1:${POT_PORT:-4416}:4416"]
+    app = services["youtube-api"]
+    assert "../.env" in app["env_file"]
+    assert not any(key.split("=", 1)[0] == "TZ" for key in app.get("environment", {}))
 
 
 def test_cdp_downloader_has_no_manual_pot_request_bypass():

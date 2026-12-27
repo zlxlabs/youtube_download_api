@@ -78,7 +78,7 @@ class Settings(BaseSettings):
         default=600, ge=10, description="Maximum interval between audio/mixed tasks (seconds)"
     )
 
-    # 向后兼容：保留旧配置名称，映射到音频间隔
+    # 兼容旧部署的输入；任务调度只使用上面的分级间隔。
     task_interval_min: int = Field(
         default=60, ge=5, description="Minimum interval between tasks (seconds) - deprecated, use audio_interval_min"
     )
@@ -172,13 +172,6 @@ class Settings(BaseSettings):
         description="CDP health check interval in seconds",
     )
 
-    cdp_connection_retry: int = Field(
-        default=3,
-        ge=1,
-        le=5,
-        description="Number of CDP connection retries",
-    )
-
     # CDP 专用熔断器配置（组件级，第一层）
     # 系统对 CDP 有两层熔断器（有意设计，非冗余）：
     #   1) 本组 CDP_CIRCUIT_* -> CDP 自带组件级熔断器（src/downloaders/cdp/downloader.py）
@@ -213,14 +206,6 @@ class Settings(BaseSettings):
         ge=300,
         le=86400,
         description="CDP connection failure notification cooldown in seconds",
-    )
-
-    # 连接池配置（预留）
-    cdp_max_connections: int = Field(
-        default=1,
-        ge=1,
-        le=10,
-        description="CDP max connections (currently only 1 is supported)",
     )
 
     # 转码配置
@@ -281,19 +266,6 @@ class Settings(BaseSettings):
         ge=20,
         le=600,
         description="Maximum page alive duration before closing (seconds)",
-    )
-
-    cdp_scroll_probability: float = Field(
-        default=0.8,
-        ge=0.0,
-        le=1.0,
-        description="[DEPRECATED] Probability of scrolling the page (0.0-1.0) - now handled internally with realistic behavior layering",
-    )
-    cdp_pause_probability: float = Field(
-        default=0.2,
-        ge=0.0,
-        le=1.0,
-        description="[DEPRECATED] Probability of pausing/resuming video (0.0-1.0) - video is now always paused after watching (for the last page)",
     )
 
     # CDP 视频播放时长控制（基于视频总时长的智能计算）

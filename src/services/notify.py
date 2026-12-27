@@ -254,11 +254,7 @@ class NotificationService:
                 moderation_info = self._build_moderation_section()
                 content += moderation_info
 
-            # 网络配置（仅开发环境显示）
-            if self.settings.debug or self.settings.http_proxy or self.settings.https_proxy:
-                network_info = self._build_network_section()
-                if network_info:
-                    content += network_info
+            content += self._build_network_section()
 
             content += "\n---\n✨ 服务已就绪，可以接受请求！"
 
@@ -430,18 +426,14 @@ class NotificationService:
 """
 
     def _build_network_section(self) -> str:
-        """构建网络配置段（仅开发环境）。"""
-        items = []
-
-        if self.settings.http_proxy:
-            items.append(f"> **HTTP 代理**: {self.settings.http_proxy}")
-        if self.settings.https_proxy:
-            items.append(f"> **HTTPS 代理**: {self.settings.https_proxy}")
-        if self.settings.base_url:
+        """构建网络配置段；代理只显示配置状态。"""
+        http_status = "已配置" if self.settings.http_proxy else "未配置"
+        https_status = "已配置" if self.settings.https_proxy else "未配置"
+        items = [f"> **HTTP 代理**: {http_status}", f"> **HTTPS 代理**: {https_status}"]
+        if self.settings.base_url and (
+            self.settings.debug or self.settings.http_proxy or self.settings.https_proxy
+        ):
             items.append(f"> **Base URL**: {self.settings.base_url}")
-
-        if not items:
-            return ""
 
         return "\n### 🌐 网络配置\n" + "\n".join(items) + "\n"
 

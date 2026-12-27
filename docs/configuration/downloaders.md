@@ -171,7 +171,6 @@ pip install playwright curl-cffi
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `CDP_HEALTH_CHECK_INTERVAL` | `300` | 健康检查间隔（秒） |
-| `CDP_CONNECTION_RETRY` | `3` | 连接重试次数 |
 | `CDP_NOTIFY_COOLDOWN` | `3600` | 通知冷却时间（秒，1小时） |
 
 #### 人类行为模拟配置
@@ -209,13 +208,6 @@ pip install playwright curl-cffi
 | `CDP_WATCH_DURATION_MAX` | `40` | 最大观看时长（秒），直播或时长获取失败时使用 |
 | `CDP_PAGE_ALIVE_MIN` | `30` | 暂停后最小存活时长（秒） |
 | `CDP_PAGE_ALIVE_MAX` | `60` | 暂停后最大存活时长（秒） |
-
-**行为概率**
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `CDP_SCROLL_PROBABILITY` | `0.8` | 滚动页面概率（0.8 = 80%） |
-| `CDP_PAUSE_PROBABILITY` | `0.2` | 暂停/恢复视频概率（0.2 = 20%，观看期间） |
 
 ### 配置示例
 
@@ -267,7 +259,6 @@ CDP_CIRCUIT_HALF_OPEN_SUCCESS=2
 
 # 健康检查
 CDP_HEALTH_CHECK_INTERVAL=300
-CDP_CONNECTION_RETRY=3
 CDP_NOTIFY_COOLDOWN=3600
 
 # 人类行为模拟（推荐启用，降低风控）
@@ -283,9 +274,6 @@ CDP_WATCH_DURATION_MIN=20
 CDP_WATCH_DURATION_MAX=40
 CDP_PAGE_ALIVE_MIN=30
 CDP_PAGE_ALIVE_MAX=60
-# 行为概率
-CDP_SCROLL_PROBABILITY=0.8
-CDP_PAUSE_PROBABILITY=0.2
 
 # 下载器优先级
 AUDIO_DOWNLOAD_PRIORITY=cdp,ytdlp,tikhub
