@@ -10,6 +10,7 @@ from src.downloaders.exceptions import AllDownloadersFailed, DownloaderError
 from src.downloaders.manager import DownloaderManager
 from src.downloaders.models import DownloaderResult, VideoMetadata
 from src.downloaders.ytdlp_downloader import YtdlpDownloader
+from src.services.task_service import TaskService
 
 
 @pytest.mark.asyncio
@@ -123,24 +124,22 @@ async def test_empty_mixed_result_from_403_stops_fallback(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_worker_rejects_audio_task_with_no_file_ids(test_settings, test_db) -> None:
-    task_service = MagicMock()
-    task_service.get_next_task = AsyncMock()
-    task_service.task_queue = MagicMock()
-    task_service.task_queue.put = AsyncMock()
+    file_service = MagicMock()
+    task_service = TaskService(test_db, test_settings, file_service)
     worker = DownloadWorker(
         db=test_db, settings=test_settings, task_service=task_service,
-        file_service=MagicMock(), callback_service=MagicMock(),
+        file_service=file_service, callback_service=MagicMock(),
         notify_service=AsyncMock(), downloader_manager=MagicMock(), metrics_collector=None,
     )
     worker.db.update_task_completed = AsyncMock(wraps=test_db.update_task_completed)
     task = Task(
         id="t", video_id="v", video_url="url", status=TaskStatus.PENDING,
         include_audio=True, include_transcript=True, priority=TaskPriority.NORMAL,
-        retry_count=1,
     )
     await test_db.create_task(task)
+    assert await test_db.increment_retry_count(task.id) == 1
     worker._running = True
-    worker.task_service.get_next_task = AsyncMock(return_value=task)
+    await worker.task_service.requeue_task(task.id)
     worker._check_ip_ban_and_decide = AsyncMock(return_value=None)
     worker._execute_task = AsyncMock(return_value={
         "audio_file_id": None, "transcript_file_id": None,

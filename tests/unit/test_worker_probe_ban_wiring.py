@@ -66,10 +66,11 @@ def _make_worker(db: AsyncMock, settings: Settings) -> DownloadWorker:
     # （min(new_count - 1, ...)），必须返回真实 int，否则 AsyncMock 默认返回值
     # 是 MagicMock，会在整数运算处炸掉，和本文件要测的熔断接线无关。
     db.increment_retry_count = AsyncMock(return_value=1)
+    db.transition_pending_task = AsyncMock(return_value=True)
 
     task_service = MagicMock()
-    task_service.task_queue = MagicMock()
-    task_service.task_queue.put = AsyncMock()
+    task_service.task_queue.qsize.return_value = 1
+    task_service.requeue_task = AsyncMock()
 
     file_service = MagicMock()
     file_service.get_all_files_for_video = AsyncMock(
@@ -150,7 +151,7 @@ class TestProbeSuccessDrivesBanRecovery:
 
         # ---------- 步骤 1：字幕探测任务成功 -> 降级到 AUDIO_BANNED ----------
         task1 = _make_task("probe-transcript", include_audio=False, include_transcript=True)
-        worker.task_service.get_next_task = AsyncMock(return_value=task1)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task1, (0, 0, task1.id)))
         worker.db.get_task = AsyncMock(return_value=task1)
         worker.downloader_manager.download_with_fallback = AsyncMock(
             return_value=DownloaderResult(
@@ -184,7 +185,7 @@ class TestProbeSuccessDrivesBanRecovery:
 
         # ---------- 步骤 2：音频探测任务成功 -> 解除熔断回到 NORMAL ----------
         task2 = _make_task("probe-audio", include_audio=True, include_transcript=False)
-        worker.task_service.get_next_task = AsyncMock(return_value=task2)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task2, (0, 0, task2.id)))
         worker.db.get_task = AsyncMock(return_value=task2)
         worker.downloader_manager.download_with_fallback = AsyncMock(
             return_value=DownloaderResult(
@@ -251,7 +252,7 @@ class TestFullBanAudioProbeRecovery:
         )
         worker._running = True
         task = _make_task("full-ban-audio", include_audio=True, include_transcript=False)
-        worker.task_service.get_next_task = AsyncMock(return_value=task)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
         worker.db.get_task = AsyncMock(return_value=task)
         worker.downloader_manager.download_with_fallback = AsyncMock(
             return_value=DownloaderResult(
@@ -299,7 +300,7 @@ class TestProbeFailureExistingSemantics(object):
 
         ban_started = worker.ip_ban_breaker.banned_at
         task = _make_task("probe-fail", include_audio=True, include_transcript=False)
-        worker.task_service.get_next_task = AsyncMock(return_value=task)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
         worker.db.get_task = AsyncMock(return_value=task)
         worker.downloader_manager.download_with_fallback = AsyncMock(
             side_effect=DownloaderError(
@@ -343,7 +344,7 @@ class TestNonProbeSuccessRegression:
         db.append_ip_ban_history.reset_mock()
 
         task = _make_task("normal-transcript", include_audio=False, include_transcript=True)
-        worker.task_service.get_next_task = AsyncMock(return_value=task)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
         worker.db.get_task = AsyncMock(return_value=task)
         worker.downloader_manager.download_with_fallback = AsyncMock(
             return_value=DownloaderResult(
@@ -399,7 +400,7 @@ class TestCachedResourceDoesNotMisleadAnalysis:
             filename="a.m4a",
             filepath="a.m4a",
         )
-        worker.task_service.get_next_task = AsyncMock(return_value=task)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
         worker.file_service.get_all_files_for_video = AsyncMock(
             return_value={"audio": cached_audio, "transcript": None}
         )
@@ -460,7 +461,7 @@ class TestFullyBannedNoNativeCaptionIsNotMisreadAsStillBanned:
         task = _make_task(
             "probe-no-caption", include_audio=False, include_transcript=True
         )
-        worker.task_service.get_next_task = AsyncMock(return_value=task)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
         worker.db.get_task = AsyncMock(return_value=task)
 
         # 第一次调用：仅字幕探测，视频没有原生字幕——成功返回但 transcript_path
@@ -547,7 +548,7 @@ class TestAudioBannedNoNativeCaptionIsNotMisreadAsUpgrade:
         task = _make_task(
             "probe-mixed-no-caption", include_audio=True, include_transcript=True
         )
-        worker.task_service.get_next_task = AsyncMock(return_value=task)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
         worker.db.get_task = AsyncMock(return_value=task)
         # 模拟 ytdlp _download_with_partial_success 的部分成功返回：音频失败、
         # 字幕降级请求成功但视频没有原生字幕（不抛异常）。
@@ -611,7 +612,7 @@ class TestAudioBannedNoNativeCaptionIsNotMisreadAsUpgrade:
             include_audio=True,
             include_transcript=True,
         )
-        worker.task_service.get_next_task = AsyncMock(return_value=task)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
         worker.db.get_task = AsyncMock(return_value=task)
         worker.downloader_manager.download_with_fallback = AsyncMock(
             return_value=DownloaderResult(
@@ -666,7 +667,7 @@ class TestFullyBannedTranscriptRealFailureKeepsBanActive:
         task = _make_task(
             "probe-transcript-fail", include_audio=False, include_transcript=True
         )
-        worker.task_service.get_next_task = AsyncMock(return_value=task)
+        worker.task_service.dequeue_task = AsyncMock(return_value=(task, (0, 0, task.id)))
         worker.db.get_task = AsyncMock(return_value=task)
         worker.downloader_manager.download_with_fallback = AsyncMock(
             side_effect=DownloaderError(

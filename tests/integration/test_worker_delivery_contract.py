@@ -79,7 +79,7 @@ async def run_task(worker, *, audio=True, transcript=True, retries=1):
     await worker.db.create_task(task)
     for _ in range(retries):
         await worker.db.increment_retry_count(task.id)
-    await worker.task_service.task_queue.put((1, task.id))
+    await worker.task_service.requeue_task(task.id, priority=1)
     worker._running = True
     await worker._process_next_task()
     await asyncio.gather(*worker._callback_tasks)
@@ -453,9 +453,9 @@ async def test_audio_retry_precedes_subtitle_fallback(stack, webhook, tmp_path, 
         if mode == 'retry':
             assert saved.status == TaskStatus.PENDING and saved.retry_count == 1
             assert saved.audio_file_id is saved.transcript_file_id is None
-            assert await asyncio.wait_for(worker.task_service.task_queue.get(), 2) == (
-                RETRY_QUEUE_PRIORITY, saved.id,
-            )
+            priority, sequence, task_id = await asyncio.wait_for(worker.task_service.task_queue.get(), 2)
+            assert (priority, task_id) == (RETRY_QUEUE_PRIORITY, saved.id)
+            assert sequence == 1
             assert webhook.empty()
         else:
             assert saved.status == TaskStatus.COMPLETED and saved.reused_transcript

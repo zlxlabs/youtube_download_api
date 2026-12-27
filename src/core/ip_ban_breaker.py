@@ -14,6 +14,10 @@ from src.utils.logger import logger
 OnStateChangeCallback = Callable[[IPBanStateChangeContext], Awaitable[None]]
 
 
+# A full ban gives audio probes a longer cooldown than subtitle probes.
+FULL_BAN_AUDIO_MIN_WAIT_MULTIPLIER = 2
+
+
 def calculate_ban_recovery_time(
     banned_at: datetime,
     last_attempt_at: Optional[datetime],
@@ -452,6 +456,17 @@ class IPBanCircuitBreaker:
             return
 
         await self.extend_ban(additional_duration)
+
+    def get_probe_min_wait(self, *, include_audio: bool) -> int | None:
+        """Use the same cooldown for scan eligibility and actual probe acquisition."""
+        if self.current_level == IPBanLevel.NORMAL or (
+            self.current_level == IPBanLevel.AUDIO_BANNED and not include_audio
+        ):
+            return None
+        # A full ban uses twice the subtitle cooldown for audio and mixed work.
+        if self.current_level == IPBanLevel.FULLY_BANNED and include_audio:
+            return self.MIN_WAIT_BEFORE_RETRY * FULL_BAN_AUDIO_MIN_WAIT_MULTIPLIER
+        return self.MIN_WAIT_BEFORE_RETRY
 
     async def try_acquire_probe(
         self, task_type: str, min_wait_override: Optional[int] = None

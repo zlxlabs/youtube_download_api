@@ -64,7 +64,7 @@ async def test_two_argument_set_services_clears_callback_service(webhook_app, mo
     await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
     request = {"video_url": VIDEO_URL, "include_audio": False}
     cached = await client.post("/api/v1/tasks", json=request)
-    assert cached.status_code == 201
+    assert cached.status_code == 200
     assert cached.json()["cache_hit"] is True
 
     errors = []
@@ -210,7 +210,7 @@ async def test_active_reuse_registers_and_delivers_without_overwriting(webhook_a
 
     for _ in range(2):
         reused = await client.post("/api/v1/tasks", json=request)
-        assert reused.status_code == 201
+        assert reused.status_code == 200
         assert reused.json()["task_id"] == task_id
     conflict = await client.post("/api/v1/tasks", json={**request, conflicting_field: f"{request[conflicting_field]}-other"})
     assert conflict.status_code == 409

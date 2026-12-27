@@ -8,7 +8,11 @@ returns them without creating a new download task.
 
 import asyncio
 import json
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from heapq import heapify
+from itertools import count
 from pathlib import Path
 from typing import Optional
 from uuid import uuid4
@@ -25,6 +29,8 @@ from src.api.schemas import (
     VideoInfoResponse,
 )
 from src.config import Settings
+from src.core.ip_ban_breaker import IPBanCircuitBreaker
+from src.core.ip_ban_models import IPBanLevel
 from src.db.database import Database
 from src.db.models import (
     CallbackStatus,
@@ -110,6 +116,57 @@ class CallbackConflictError(Exception):
     """The covering active task cannot accept the requested webhook."""
 
 
+QueueEntry = tuple[int, int, str]
+
+
+class TaskQueue(asyncio.PriorityQueue[QueueEntry]):
+    _queue: list[QueueEntry]  # Heap initialized by PriorityQueue.
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_flight: dict[str, QueueEntry] = {}
+        self._held_restores: dict[str, QueueEntry | None] = {}
+
+    @contextmanager
+    def hold_restores(self, task_id: str) -> Iterator[None]:
+        """Do not return a scanned entry while DELETE awaits its commit result."""
+        self._held_restores[task_id] = None
+        try:
+            yield
+        finally:
+            entry = self._held_restores.pop(task_id)
+            if entry is not None:
+                self.put_nowait(entry)
+
+    def position(self, task_id: str) -> int | None:
+        snapshot = [*self._queue, *self.in_flight.values()]
+        entry = next((item for item in snapshot if item[2] == task_id), None)
+        return None if entry is None else 1 + sum(item < entry for item in snapshot)
+
+    def discard(self, task_id: str) -> None:
+        if task_id in self._held_restores:
+            self._held_restores[task_id] = None
+        self.in_flight.pop(task_id, None)
+        remaining = [entry for entry in self._queue if entry[2] != task_id]
+        removed = len(self._queue) - len(remaining)
+        if removed:
+            self._queue[:] = remaining
+            heapify(self._queue)
+            for _ in range(removed):
+                self.task_done()
+
+    def restore(self, entries: Iterable[QueueEntry]) -> None:
+        """Restore scan entries without yielding, except those discarded by DELETE."""
+        for entry in entries:
+            task_id = entry[2]
+            if self.in_flight.get(task_id) == entry:
+                del self.in_flight[task_id]
+                if task_id in self._held_restores:
+                    self._held_restores[task_id] = entry
+                else:
+                    self.put_nowait(entry)
+
+
 class TaskService:
     """
     Service for managing download tasks.
@@ -141,11 +198,11 @@ class TaskService:
         self.settings = settings
         self.file_service = file_service
         self.downloader_manager = downloader_manager
-        # Task queue for worker to consume
-        # 使用优先级队列：(priority, task_id)
-        # priority=0: 新任务（高优先级）
-        # priority=1: 重试任务（低优先级）
-        self._task_queue: asyncio.PriorityQueue[tuple[int, str]] = asyncio.PriorityQueue()
+        # Sequence preserves FIFO ties independently of the task UUID.
+        self._task_queue = TaskQueue()
+        self._queue_sequence = count()
+        self._queue_updates = asyncio.Lock()
+        self.ip_ban_breaker: IPBanCircuitBreaker | None = None
 
         # 按 video_id 的进程内互斥锁：串行化 create_task 里"文件缓存检查 ->
         # 活跃任务检查 -> precheck -> 建任务"整段临界区，防止同一视频并发 POST 时
@@ -165,30 +222,17 @@ class TaskService:
         self._video_locks = KeyedLockManager()
 
     @property
-    def task_queue(self) -> asyncio.PriorityQueue[tuple[int, str]]:
-        """Get the task queue."""
+    def task_queue(self) -> TaskQueue:
         return self._task_queue
 
     async def create_task(self, request: CreateTaskRequest) -> TaskResponse:
-        """
-        Create a new download task or return cached resources.
+        response, _ = await self.create_task_with_outcome(request)
+        return response
 
-        Resource-based caching logic:
-        1. Check if requested files already exist for this video
-        2. If all needed files exist -> return immediately with cached resources
-        3. If some files missing -> create task to download missing files
-        4. If active task exists for same video -> return existing task
+    async def create_task_with_outcome(self, request: CreateTaskRequest) -> tuple[TaskResponse, bool]:
+        """Return the response and whether this request persisted a new task row.
 
-        并发安全：整个方法体（文件缓存检查/活跃任务检查/precheck/建任务）都在
-        video 级锁内执行（见 self._video_locks，KeyedLockManager），串行化同一
-        视频的并发请求，避免 TOCTOU 窗口内重复建任务。不同视频使用不同的锁实例，
-        互不阻塞。
-
-        Args:
-            request: Task creation request.
-
-        Returns:
-            TaskResponse with task details or cached resources.
+        The per-video lock covers cache lookup, deduplication, precheck and creation.
         """
         video_id = extract_video_id(request.video_url)
         if not video_id:
@@ -199,20 +243,8 @@ class TaskService:
 
     async def _create_task_locked(
         self, video_id: str, request: CreateTaskRequest
-    ) -> TaskResponse:
-        """
-        create_task 的实际逻辑，调用方必须已持有该 video_id 的锁。
-
-        拆成独立方法只是为了让 create_task 的锁作用域一目了然；这里不重复
-        获取锁，也不做任何仅靠锁本身无法保证的额外校验。
-
-        Args:
-            video_id: 已从 request.video_url 解析出的视频 ID。
-            request: Task creation request.
-
-        Returns:
-            TaskResponse with task details or cached resources.
-        """
+    ) -> tuple[TaskResponse, bool]:
+        """Create or reuse a task while holding the video lock."""
         # Check existing resources for this video
         existing_files = await self.file_service.get_all_files_for_video(video_id)
         existing_audio = existing_files.get("audio")
@@ -257,7 +289,7 @@ class TaskService:
                     )
                 response.task_id = task_id
                 response.priority = request.priority
-            return response
+            return response, response.task_id is not None
 
         # Check for active (pending/downloading) tasks for same video.
         # 同一视频允许同时存在多条活跃任务（如旧的 audio-only 任务仍在跑，又来了
@@ -300,7 +332,7 @@ class TaskService:
                     logger.info(f"Found active task for video {video_id}: {active_task.id}")
                     response = await self._build_task_response(active_task)
                     response.message = "Task already in progress"
-                    return response
+                    return response, False
 
             logger.info(
                 f"{len(active_tasks)} active task(s) for video {video_id} do not cover remaining "
@@ -336,14 +368,10 @@ class TaskService:
             created_at=datetime.now(timezone.utc),
         )
 
-        await self.db.create_task(task)
-
-        # 计算队列优先级（基于用户优先级和任务类型）
-        queue_priority = calculate_queue_priority(
-            user_priority=task.priority,
-            include_audio=task.include_audio,
-            include_transcript=task.include_transcript,
-        )
+        queue_priority = self._queue_priority(task)
+        async with self._queue_updates:
+            await self.db.create_task(task)
+            self._enqueue(task.id, queue_priority)
 
         logger.info(
             f"Created task {task.id} for video {video_id} "
@@ -352,12 +380,7 @@ class TaskService:
             f"reused_audio={task.reused_audio}, reused_transcript={task.reused_transcript})"
         )
 
-        # Add to queue for worker
-        await self._task_queue.put((queue_priority, task.id))
-
-        # Build response
-        response = await self._build_task_response(task)
-        return response
+        return await self._build_task_response(task), True
 
     async def _precheck_video_downloadable(
         self, video_id: str, request: CreateTaskRequest
@@ -677,45 +700,87 @@ class TaskService:
         Raises:
             ValueError: If task cannot be cancelled.
         """
-        task = await self.db.get_task(task_id)
-        if not task:
-            return None
-
-        if task.status != TaskStatus.PENDING:
-            raise ValueError(f"Cannot cancel task with status: {task.status.value}")
-
-        await self.db.update_task_status(task_id, TaskStatus.CANCELLED)
+        queue = self._task_queue
+        async with self._queue_updates:
+            with queue.hold_restores(task_id):
+                try:
+                    cancelled = await self.db.transition_pending_task(task_id, TaskStatus.CANCELLED)
+                except asyncio.CancelledError:
+                    # COMMIT may have won. Finish checking before exposing the heap,
+                    # even if shutdown interrupts the HTTP coroutine a second time.
+                    lookup = asyncio.create_task(self.db.get_task(task_id))
+                    while not lookup.done():
+                        try:
+                            await asyncio.shield(lookup)
+                        except asyncio.CancelledError:
+                            continue
+                    task = lookup.result()
+                    if task is None or task.status == TaskStatus.CANCELLED:
+                        queue.discard(task_id)
+                    raise
+                if cancelled:
+                    queue.discard(task_id)
+                task = await self.db.get_task(task_id)
+                if task is None:
+                    queue.discard(task_id)
+                    return None
+                if not cancelled:
+                    if task.status == TaskStatus.CANCELLED:
+                        queue.discard(task_id)
+                    raise ValueError(f"Cannot cancel task with status: {task.status.value}")
         logger.info(f"Task cancelled: {task_id}")
-
-        task.status = TaskStatus.CANCELLED
         response = await self._build_task_response(task)
         response.message = "Task cancelled successfully"
         return response
 
-    async def get_next_task(self) -> Optional[Task]:
-        """
-        Get next task from queue.
+    @staticmethod
+    def _queue_priority(task: Task) -> int:
+        return calculate_queue_priority(task.priority, task.include_audio, task.include_transcript)
 
-        优先级队列会自动按优先级排序：
-        - priority=0: 新任务（高优先级，先处理）
-        - priority=1: 重试任务（低优先级，后处理）
+    def _enqueue(self, task_id: str, priority: int, sequence: int | None = None) -> None:
+        seq = next(self._queue_sequence) if sequence is None else sequence
+        self._task_queue.put_nowait((priority, seq, task_id))
 
-        Returns:
-            Task object or None if queue is empty.
-        """
-        try:
-            # 从优先级队列获取任务，解包 (priority, task_id)
-            priority, task_id = await asyncio.wait_for(self._task_queue.get(), timeout=1.0)
+    async def requeue_task(
+        self, task_id: str, priority: int | None = None, sequence: int | None = None
+    ) -> None:
+        # Even a timer that already knows the priority must arbitrate with DELETE.
+        async with self._queue_updates:
             task = await self.db.get_task(task_id)
+            if task is None or task.status != TaskStatus.PENDING:
+                return
+            self._enqueue(task_id, self._queue_priority(task) if priority is None else priority, sequence)
 
-            # Skip if task was cancelled while waiting
-            if task and task.status != TaskStatus.PENDING:
-                logger.debug(f"Skipping task {task_id} with status {task.status}")
-                return None
-
-            return task
-        except asyncio.TimeoutError:
+    async def get_next_task(self) -> Optional[Task]:
+        item = await self.dequeue_task()
+        if item is None:
             return None
+        task, _ = item
+        self._task_queue.in_flight.pop(task.id, None)
+        return task
+
+    async def dequeue_task(self, *, wait: bool = True) -> tuple[Task, QueueEntry] | None:
+        """Pop pending work, retaining its rank and original key until dispatch."""
+        while True:
+            try:
+                if wait:
+                    async with asyncio.timeout(1.0):
+                        entry = await self._task_queue.get()
+                else:
+                    entry = self._task_queue.get_nowait()
+            except (TimeoutError, asyncio.QueueEmpty):
+                return None
+            self._task_queue.task_done()
+            task_id = entry[2]
+            self._task_queue.in_flight[task_id] = entry
+            try:
+                task = await self.db.get_task(task_id)
+            except BaseException:
+                self._task_queue.restore([entry])
+                raise
+            if task is not None and task.status == TaskStatus.PENDING:
+                return task, entry
+            self._task_queue.in_flight.pop(task_id, None)
 
     # 恢复 pending 任务时每批拉取的数量。
     # 历史 bug：曾经硬编码 get_pending_tasks(limit=100) 单次拉取，堆积超过
@@ -745,13 +810,7 @@ class TaskService:
                 break
 
             for task in tasks:
-                # 启动时恢复的任务，重新计算队列优先级
-                queue_priority = calculate_queue_priority(
-                    user_priority=task.priority,
-                    include_audio=task.include_audio,
-                    include_transcript=task.include_transcript,
-                )
-                await self._task_queue.put((queue_priority, task.id))
+                self._enqueue(task.id, self._queue_priority(task))
                 count += 1
 
             offset += len(tasks)
@@ -793,7 +852,13 @@ class TaskService:
 
         # Add queue position for pending tasks
         if task.status == TaskStatus.PENDING:
-            position = await self.db.get_queue_position(task.id)
+            breaker = self.ip_ban_breaker
+            if breaker is not None and breaker.get_current_level() != IPBanLevel.NORMAL:
+                # Probe eligibility can change the execution order for all pending work.
+                return response
+            position = self._task_queue.position(task.id)
+            if position is None:
+                return response
             response.position = position
             # Estimate wait time based on task type
             # 字幕任务使用短间隔估算，音频/混合任务使用长间隔估算
