@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import timedelta
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -345,7 +346,7 @@ async def test_completed_result_ignores_legacy_list_details(stack, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['retry', 'exhausted', 'full_ban'])
+@pytest.mark.parametrize('mode', ['retry', 'exhausted', 'full_ban', 'full_ban_allowed'])
 async def test_audio_retry_precedes_subtitle_fallback(stack, webhook, tmp_path, monkeypatch, mode):
     worker, ytdlp = stack
     manager = worker.downloader_manager
@@ -353,7 +354,7 @@ async def test_audio_retry_precedes_subtitle_fallback(stack, webhook, tmp_path, 
     ytdlp._downloader.download = AsyncMock(side_effect=error)
     source = tmp_path / 'test.en.srt'
     source.write_bytes(b'fixture')
-    if mode != 'full_ban':
+    if mode in {'retry', 'exhausted'}:
         cached = await worker.file_service.create_file_record(VIDEO, FileType.TRANSCRIPT, source)
         monkeypatch.setitem(RETRY_CONFIG, error.error_code, {'max_retries': 1, 'backoff': [0], 'jitter': 0})
         saved = await run_task(worker, transcript=False, retries=int(mode == 'exhausted'))
@@ -370,13 +371,29 @@ async def test_audio_retry_precedes_subtitle_fallback(stack, webhook, tmp_path, 
             assert saved.partial_success
             assert json.loads(webhook.get_nowait())['result']['partial_success'] is True
     else:
-        ytdlp._downloader.extract_transcript_only = AsyncMock()
+        ytdlp._downloader._extract_info_only = Mock(return_value=_InfoExtractionResult(
+            VideoInfo(title='Fixture'), VIDEO, raw_tracks(), True,
+        ))
+        ytdlp._downloader._tikhub_service.fetch_subtitle = AsyncMock(side_effect=write_caption)
         await worker.ip_ban_breaker.trigger_full_ban()
+        allowed = mode == 'full_ban_allowed'
+        if allowed:
+            worker.ip_ban_breaker.banned_at -= timedelta(
+                seconds=worker.settings.ip_ban_min_wait_before_retry + 1,
+            )
         task = Task(id='blocked', video_id=VIDEO, video_url=URL, include_audio=True,
                     include_transcript=False, status=TaskStatus.DOWNLOADING, retry_count=1)
         await worker.db.create_task(task)
         with pytest.raises(AllDownloadersFailed) as exc:
             await manager.download_with_fallback(URL, VIDEO, tmp_path, True, False)
+        # 透过真实编排计数：若未放行，连字幕链的元数据前置请求也不得启动。
+        manager.download_with_fallback = AsyncMock(wraps=manager.download_with_fallback)
         await worker._handle_download_error(task, exc.value)
-        ytdlp._downloader.extract_transcript_only.assert_not_awaited()
-        assert (await worker.db.get_task(task.id)).status == TaskStatus.FAILED
+        saved = await worker.db.get_task(task.id)
+        assert manager.download_with_fallback.await_count == int(allowed)
+        assert ytdlp._downloader._extract_info_only.call_count == int(allowed)
+        assert saved.status == (TaskStatus.COMPLETED if allowed else TaskStatus.FAILED)
+        assert saved.partial_success is allowed
+        assert worker.ip_ban_breaker.get_current_level() == (
+            IPBanLevel.AUDIO_BANNED if allowed else IPBanLevel.FULLY_BANNED
+        )

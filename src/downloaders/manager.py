@@ -433,9 +433,10 @@ class DownloaderManager:
         metadata_dict = await self.get_metadata(video_url, video_id)
 
         if metadata_dict:
+            metadata_title = metadata_dict.get("title") or "N/A"
             logger.info(
                 f"✓ Metadata fetched before download: {video_id} "
-                f"(title: {metadata_dict.get('title', 'N/A')[:50]})"
+                f"(title: {metadata_title[:50]})"
             )
 
             # 检查是否为未开始的直播/预约直播/正在直播，提前拒绝下载
