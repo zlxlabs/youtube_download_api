@@ -164,21 +164,8 @@ class Settings(BaseSettings):
         description="Use curl_cffi for TLS fingerprinting",
     )
 
-    # 健康检查
-    cdp_health_check_interval: int = Field(
-        default=300,
-        ge=60,
-        le=3600,
-        description="CDP health check interval in seconds",
-    )
-
-    # CDP 专用熔断器配置（组件级，第一层）
-    # 系统对 CDP 有两层熔断器（有意设计，非冗余）：
-    #   1) 本组 CDP_CIRCUIT_* -> CDP 自带组件级熔断器（src/downloaders/cdp/downloader.py）
-    #      由健康检查（浏览器/cookie 可达性）+ 下载结果共同驱动，负责企微告警与 /health 状态。
-    #   2) 下方 CIRCUIT_BREAKER_* -> manager 编排级熔断器（src/downloaders/circuit_breaker.py）
-    #      三个下载器（cdp/ytdlp/tikhub）共用，决定何时降级切换。
-    # 阈值默认 CDP 组件级(3) < 编排级(5)，故 CDP 组件级通常先跳闸。
+    # CDP 地址级保护：只统计 connect_over_cdp 一类的连接失败，用于地址故障转移。
+    # 下载器级降级由 manager 的 CIRCUIT_BREAKER_* 控制。
     cdp_circuit_failure_threshold: int = Field(
         default=3,
         ge=1,
@@ -191,13 +178,6 @@ class Settings(BaseSettings):
         ge=300,
         le=7200,
         description="CDP circuit breaker: timeout in seconds (default: 30 minutes)",
-    )
-
-    cdp_circuit_half_open_success: int = Field(
-        default=2,
-        ge=1,
-        le=5,
-        description="CDP circuit breaker: success threshold in half-open state",
     )
 
     # 企微通知频率限制

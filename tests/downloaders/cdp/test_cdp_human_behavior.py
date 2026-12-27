@@ -400,8 +400,8 @@ class TestBackgroundHumanBehavior:
         assert page.is_closed.call_count == 6
         page.evaluate.assert_not_awaited()
 
-        # 验证：cookie 文件被清理
-        assert not cookie_file.exists()
+        # 后台只拥有 Page，临时 Cookie 由主下载流程清理。
+        assert cookie_file.read_text(encoding="utf-8") == "test cookies"
 
 
 if __name__ == "__main__":
