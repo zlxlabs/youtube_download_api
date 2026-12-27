@@ -690,12 +690,16 @@ class TaskService:
         item = await self.dequeue_task()
         return item[0] if item else None
 
-    async def dequeue_task(self) -> tuple[Task, QueueEntry] | None:
+    async def dequeue_task(self, *, wait: bool = True) -> tuple[Task, QueueEntry] | None:
         """Pop a pending task and its original scheduling key for ban deferral."""
         while True:
             try:
-                entry = await asyncio.wait_for(self._task_queue.get(), timeout=1.0)
-            except asyncio.TimeoutError:
+                if wait:
+                    async with asyncio.timeout(1.0):
+                        entry = await self._task_queue.get()
+                else:
+                    entry = self._task_queue.get_nowait()
+            except (TimeoutError, asyncio.QueueEmpty):
                 return None
             self._task_queue.task_done()
             task = await self.db.get_task(entry[2])
@@ -778,11 +782,15 @@ class TaskService:
 
         # Add queue position for pending tasks
         if task.status == TaskStatus.PENDING:
+            breaker = self.ip_ban_breaker
+            if breaker is not None:
+                min_wait = breaker.get_probe_min_wait(include_audio=task.include_audio)
+                task_type = "audio" if task.include_audio else "transcript_only"
+                if min_wait is not None and not breaker.should_allow_attempt(task_type, min_wait)[0]:
+                    return response
             position = self._task_queue.position(task.id)
             response.position = position
-            if position is None or (
-                self.ip_ban_breaker and self.ip_ban_breaker.get_current_level() != IPBanLevel.NORMAL
-            ):
+            if position is None or (breaker and breaker.get_current_level() != IPBanLevel.NORMAL):
                 return response
             # Estimate wait time based on task type
             # 字幕任务使用短间隔估算，音频/混合任务使用长间隔估算

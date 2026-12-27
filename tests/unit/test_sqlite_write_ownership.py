@@ -10,6 +10,7 @@ import pytest
 from fastapi import UploadFile
 
 from src.db.models import FileRecord, FileType, VideoInfo
+from src.downloaders.manager import DownloaderManager
 from src.services.manual_upload_service import (
     InvalidFileFormatError,
     ManualUploadError,
@@ -131,3 +132,48 @@ async def test_only_published_manual_audio_updates_shared_metadata(
     )
     files = await test_db.get_files_by_video(VIDEO)
     assert [file.upload_source for file in files] == ([] if error else ["manual"])
+
+
+@pytest.mark.parametrize("manual_author", ["Uploader", None])
+async def test_inflight_automatic_metadata_cannot_overwrite_manual_publication(
+    test_db, test_settings, file_service, monkeypatch, manual_author
+):
+    await test_db.get_or_create_video_resource(VIDEO)
+    await test_db.update_video_resource(VIDEO, video_info=VideoInfo(title="Cached", duration=10))
+    fetching, finish_fetch = asyncio.Event(), asyncio.Event()
+    video_url = f"https://www.youtube.com/watch?v={VIDEO}"
+
+    async def fetch_metadata(video_url, video_id):
+        assert video_id == VIDEO
+        fetching.set()
+        await finish_fetch.wait()
+        return {"title": "From network", "author": "Channel", "duration": 32, "live_broadcast_content": "none"}
+
+    async def transcode(*, input_file, output_dir, target_bitrate):
+        output = output_dir / "converted.m4a"
+        output.write_bytes(input_file.read_bytes())
+        return output
+
+    downloader = Mock(fetch_metadata=AsyncMock(side_effect=fetch_metadata), close=AsyncMock())
+    downloader.name = "offline"
+    test_settings.metadata_priority = "offline"
+    monkeypatch.setattr(DownloaderManager, "_init_downloaders", lambda self: [downloader])
+    manager = DownloaderManager(test_settings, test_db)
+    converter = Mock(is_supported_format=Mock(return_value=True), transcode_to_m4a=AsyncMock(side_effect=transcode))
+    service = ManualUploadService(test_db, file_service, converter, manager, test_settings)
+    upload = UploadFile(io.BytesIO(b"audio"), filename="manual.mp4", size=5)
+    try:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            refresh = group.create_task(manager.get_metadata(video_url, VIDEO, force_refresh=True))
+            await fetching.wait()
+            await service.handle_upload(video_url, upload, {"title": "Manual", "author": manual_author})
+            published = await test_db.get_file_by_video(VIDEO, FileType.AUDIO)
+            assert published.upload_source == "manual"
+            finish_fetch.set()
+        assert refresh.result()["title"] == "From network"
+
+        stored = (await test_db.get_video_resource(VIDEO)).video_info
+        assert (stored.title, stored.author) == ("Manual", manual_author or "Channel")
+        assert (stored.duration, stored.live_broadcast_content) == (32, "none")
+    finally:
+        await manager.close()

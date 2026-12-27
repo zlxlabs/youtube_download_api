@@ -293,6 +293,7 @@ class ManualUploadService:
                     merged_metadata = self._merge_metadata(auto_metadata, manual_metadata)
                     if manual_metadata and self._has_metadata(merged_metadata):
                         await self.db.update_video_resource(video_id, video_info=merged_metadata)
+                    # Publish the manual-audio marker in the same commit as the identity fields.
                     file_record = await self.file_service.create_file_record(
                         video_id=video_id,
                         file_type=FileType.AUDIO,

@@ -42,14 +42,6 @@ from src.services.notify import NotificationService
 from src.services.task_service import QueueEntry, TaskService
 from src.utils.logger import logger
 
-# 全局熔断（FULLY_BANNED）下，音频/混合任务的最小等待时间相对字幕任务的倍数。
-# 全局熔断意味着连字幕请求都被 YouTube 拒绝，说明风控比仅音频熔断
-# （AUDIO_BANNED）更严格，此时音频探测需要比字幕探测更保守地多等一段时间，
-# 避免刚触发全局熔断就用音频请求去试探，加重封禁。默认配置
-# （IP_BAN_MIN_WAIT_BEFORE_RETRY=3600）下等价于原先硬编码的 3600s/7200s，
-# 行为不变。
-FULL_BAN_AUDIO_MIN_WAIT_MULTIPLIER = 2
-
 # FULLY_BANNED 分支延迟重试的最小下限（秒）。get_remaining_time() 和
 # should_allow_attempt() 是两次独立调用，中间隔着几毫秒的执行耗时，边界情况下
 # remaining 可能已经被算成 0，但 should_allow_attempt() 仍判定为不允许——如果
@@ -502,49 +494,54 @@ class DownloadWorker:
     async def _get_executable_task(
         self,
     ) -> tuple[Optional[Task], Optional[ExecutionDecision]]:
-        """
-        从队列中获取一个可执行的任务，跳过被 IP 熔断阻止的任务。
-
-        IP ban skip flow:
-          1. Pop task from queue
-          2. Check IP ban compatibility
-          3. If incompatible -> re-queue task, try next one
-          4. If compatible (or probe allowed) -> return task
-          5. If queue exhausted -> sleep(min(ban_remaining, 60s)), return None
-
-        Returns:
-            (task, decision) tuple. task=None if no executable task found.
-        """
+        """Scan once without re-inserting blocked heap entries until the scan ends."""
         deferred_tasks: list[QueueEntry] = []
-        max_attempts = 20  # 避免无限循环，最多扫描 20 个任务
+        candidate: tuple[Task, QueueEntry] | None = None
+        claim_at: datetime | None = None
+        decision: ExecutionDecision | None = None
 
         try:
-            for _ in range(max_attempts):
-                item = await self.task_service.dequeue_task()
-                if not item:
-                    break
-                task, entry = item
+            try:
+                while item := await self.task_service.dequeue_task(wait=not deferred_tasks):
+                    candidate = item
+                    task, entry = item
 
-                decision = await self._check_ip_ban_and_decide(task, acquire_probe=False)
-                if decision and decision.action == "delay":
+                    decision = await self._check_ip_ban_and_decide(task, acquire_probe=False)
+                    if not decision or decision.action != "delay":
+                        # Claim before occupying the probe. Keep the exact claim key even
+                        # if cancellation interrupts the SQLite commit acknowledgement.
+                        claim_at = datetime.now(timezone.utc)
+                        if not await self.db.transition_pending_task(
+                            task.id, TaskStatus.DOWNLOADING, started_at=claim_at,
+                        ):
+                            candidate, claim_at = None, None
+                            continue
+
+                        self.downloader_manager.reset_cancel_all()
+                        decision = await self._check_ip_ban_and_decide(task)
+                        if not decision or decision.action != "delay":
+                            break
+
+                        await self.db.release_task_claim(task.id, claim_at)
+
                     deferred_tasks.append(entry)
-                    continue
-
-                # A cancelled task must never spend the probe window.
-                if not await self.db.transition_pending_task(task.id, TaskStatus.DOWNLOADING):
-                    continue
-
-                decision = await self._check_ip_ban_and_decide(task)
-                if decision and decision.action == "delay":
-                    # Another attempt took the probe while the claim was being persisted.
-                    await self.db.update_task_status(task.id, TaskStatus.PENDING)
-                    deferred_tasks.append(entry)
-                    continue
-                task.status = TaskStatus.DOWNLOADING
-                return task, decision
-        finally:
-            for priority, sequence, task_id in deferred_tasks:
+                    candidate, claim_at = None, None
+            finally:
+                for priority, sequence, task_id in deferred_tasks:
+                    await self.task_service.requeue_task(task_id, priority, sequence)
+        except BaseException:
+            if candidate is not None:
+                task, (priority, sequence, task_id) = candidate
+                if claim_at is not None:
+                    await self.db.release_task_claim(task.id, claim_at)
                 await self.task_service.requeue_task(task_id, priority, sequence)
+            raise
+
+        if candidate is not None:
+            task, _ = candidate
+            task.status = TaskStatus.DOWNLOADING
+            task.started_at = claim_at
+            return task, decision
 
         if deferred_tasks:
             ban_remaining = self.ip_ban_breaker.get_remaining_time()
@@ -588,9 +585,6 @@ class DownloadWorker:
         is_probe = decision.is_probe if decision else False
         ban_level_before = self.ip_ban_breaker.get_current_level()
         probe_analyzed = False
-
-        # 重置取消标志，为新任务准备
-        self.downloader_manager.reset_cancel_all()
 
         try:
             # Execute task (smart download - only what's needed, with timeout guard)
@@ -1400,94 +1394,32 @@ class DownloadWorker:
             ExecutionDecision 如果需要特殊处理（延迟/拒绝），
             None 表示可以正常执行
         """
-        ban_level = self.ip_ban_breaker.get_current_level()
+        breaker = self.ip_ban_breaker
+        min_wait = breaker.get_probe_min_wait(include_audio=task.include_audio)
+        if min_wait is None:
+            return None
 
-        if ban_level == IPBanLevel.NORMAL:
-            return None  # 正常执行
-
+        full_ban = breaker.get_current_level() == IPBanLevel.FULLY_BANNED
         task_type = self._get_task_type(task)
-
-        # 音频熔断状态
-        if ban_level == IPBanLevel.AUDIO_BANNED:
-            if task_type == "transcript_only":
-                # 字幕任务允许执行
-                return None
-
-            # 音频/混合任务，检查是否可以尝试
-            allowed, reason = (
-                await self.ip_ban_breaker.try_acquire_probe(task_type)
-                if acquire_probe else self.ip_ban_breaker.should_allow_attempt(task_type)
-            )
-
-            if not allowed:
-                # 不允许，延迟任务
-                remaining = self.ip_ban_breaker.get_remaining_time()
-                return ExecutionDecision(
-                    action="delay",
-                    reason=f"Audio ban active: {reason}",
-                    delay_seconds=remaining,
-                )
-
-            # 仅实际占用名额时记录探测开始。
-            if acquire_probe:
-                logger.info(
-                    f"Task {task.id} [{task_type}] allowed as recovery probe "
-                    f"after {self.ip_ban_breaker.get_time_since_ban() // 60} minutes"
-                )
+        allowed, reason = (
+            await breaker.try_acquire_probe(task_type, min_wait_override=min_wait)
+            if acquire_probe else breaker.should_allow_attempt(task_type, min_wait_override=min_wait)
+        )
+        if not allowed:
+            remaining = breaker.get_remaining_time(min_wait_override=min_wait)
             return ExecutionDecision(
-                action="execute",
-                reason="Recovery probe allowed",
-                is_probe=True,
+                action="delay",
+                reason=f"{'Full IP ban' if full_ban else 'Audio ban'} active: {reason}",
+                delay_seconds=max(remaining, MIN_DELAY_SECONDS_FLOOR) if full_ban else remaining,
             )
 
-        # 全局熔断状态
-        elif ban_level == IPBanLevel.FULLY_BANNED:
-            # 全局熔断更严格：字幕任务用配置的基础等待时间，音频/混合任务用其
-            # FULL_BAN_AUDIO_MIN_WAIT_MULTIPLIER 倍。两者都来自
-            # settings.ip_ban_min_wait_before_retry，运维调
-            # IP_BAN_MIN_WAIT_BEFORE_RETRY 现在能同时影响这两个分支。
-            base_min_wait = self.settings.ip_ban_min_wait_before_retry
-            min_wait = (
-                base_min_wait
-                if task_type == "transcript_only"
-                else base_min_wait * FULL_BAN_AUDIO_MIN_WAIT_MULTIPLIER
-            )
-
-            allowed, reason = (
-                await self.ip_ban_breaker.try_acquire_probe(task_type, min_wait_override=min_wait)
-                if acquire_probe else self.ip_ban_breaker.should_allow_attempt(task_type, min_wait_override=min_wait)
-            )
-
-            if not allowed:
-                # remaining 必须用与上面放行判定完全相同的 min_wait 口径计算，
-                # 否则会出现 get_remaining_time() 按熔断器默认 min_wait（可能小于
-                # 音频任务实际使用的 2 倍值）算出剩余时间，与真正决定"是否放行"
-                # 的 min_wait_override 互相错位——旧代码曾用
-                # max(remaining, min_wait) 掩盖这个错位，代价是哪怕探测窗口只剩
-                # 几分钟，也会把任务硬推迟整整一个 min_wait 窗口。这里改为把同一个
-                # min_wait 传给 get_remaining_time()，remaining 与放行判定共享
-                # 同一套时间基准，不再需要 max() 补丁。
-                remaining = self.ip_ban_breaker.get_remaining_time(
-                    min_wait_override=min_wait
-                )
-                # 小下限防止 remaining 边界归零但仍被拒绝时形成紧循环，详见
-                # MIN_DELAY_SECONDS_FLOOR 定义处的说明。
-                delay_seconds = max(remaining, MIN_DELAY_SECONDS_FLOOR)
-                return ExecutionDecision(
-                    action="delay",
-                    reason=f"Full IP ban active: {reason}",
-                    delay_seconds=delay_seconds,
-                )
-
-            if acquire_probe:
-                logger.info(f"Task {task.id} [{task_type}] allowed as recovery probe during full ban")
-            return ExecutionDecision(
-                action="execute",
-                reason="Full ban recovery probe allowed",
-                is_probe=True,
-            )
-
-        return None
+        if acquire_probe:
+            logger.info(f"Task {task.id} [{task_type}] allowed as recovery probe")
+        return ExecutionDecision(
+            action="execute",
+            reason="Full ban recovery probe allowed" if full_ban else "Recovery probe allowed",
+            is_probe=True,
+        )
 
     async def _analyze_result_and_update_ban(
         self,

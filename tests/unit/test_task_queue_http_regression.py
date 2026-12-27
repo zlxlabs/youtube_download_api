@@ -59,14 +59,34 @@ async def test_http_queue_position_matches_priority_and_fifo(queue_app, monkeypa
 
     worker = DownloadWorker(tasks.db, tasks.settings, tasks, tasks.file_service, callbacks, Mock(),
                             downloader_manager=Mock())
-    unbanned = (await client.get("/api/v1/tasks/urgent")).json()
-    assert unbanned["estimated_wait"] is not None
-    await worker.ip_ban_breaker.trigger_full_ban(reason="test")
     await tasks.requeue_task("retry", RETRY_QUEUE_PRIORITY)
     ordered = ["urgent", "caption", "z-first", "a-second", "retry"]
     for rank, task_id in enumerate(ordered, 1):
         body = (await client.get(f"/api/v1/tasks/{task_id}")).json()
-        assert (body["position"], body["estimated_wait"]) == (rank, None)
+        assert body["position"] == rank
+        assert body["estimated_wait"] is not None
+
+    async def queue_fields(task_id):
+        body = (await client.get(f"/api/v1/tasks/{task_id}")).json()
+        return body["position"], body["estimated_wait"]
+
+    breaker = worker.ip_ban_breaker
+    await breaker.trigger_audio_ban(reason="test")
+    assert await queue_fields("urgent") == (None, None)
+    assert await queue_fields("caption") == (2, None)
+    await breaker.trigger_full_ban(reason="test")
+    for task_id in ordered:
+        assert await queue_fields(task_id) == (None, None)
+
+    base_wait = tasks.settings.ip_ban_min_wait_before_retry
+    await breaker.restore_state(
+        level=IPBanLevel.FULLY_BANNED, last_attempt_at=None, failed_attempts=0,
+        banned_at=datetime.now() - timedelta(seconds=1.5 * base_wait),
+    )
+    assert await queue_fields("caption") == (2, None)
+    assert await queue_fields("urgent") == (None, None)
+    assert breaker.last_attempt_at is None
+    await breaker.reset_to_normal()
     assert [(await tasks.get_next_task()).id for _ in ordered] == ordered
 
 
@@ -114,14 +134,14 @@ async def test_claim_and_cancel_arbitrate_before_spending_a_probe(queue_app, mon
     at_claim, release_claim = asyncio.Event(), asyncio.Event()
     transition = tasks.db.transition_pending_task
 
-    async def gated_transition(task_id, status):
+    async def gated_transition(task_id, status, *, started_at=None):
         if status != TaskStatus.DOWNLOADING:
-            return await transition(task_id, status)
+            return await transition(task_id, status, started_at=started_at)
         if claim_wins:
-            claimed = await transition(task_id, status)
+            claimed = await transition(task_id, status, started_at=started_at)
         at_claim.set()
         await release_claim.wait()
-        return claimed if claim_wins else await transition(task_id, status)
+        return claimed if claim_wins else await transition(task_id, status, started_at=started_at)
 
     async def download(claimed_task):
         audio = tmp_path / "downloaded.m4a"
@@ -162,3 +182,77 @@ async def test_claim_and_cancel_arbitrate_before_spending_a_probe(queue_app, mon
         execute.assert_not_awaited()
         assert await callbacks.recover_pending_callbacks() == 0
         receiver.assert_not_awaited()
+
+
+async def test_ban_scan_reaches_compatible_task_behind_blocked_fifo_batch(queue_app):
+    _, tasks, callbacks, _ = queue_app
+    worker = DownloadWorker(tasks.db, tasks.settings, tasks, tasks.file_service, callbacks, Mock(),
+                            downloader_manager=Mock())
+    # Higher priority than the runnable subtitle task and beyond the old 20-entry limit.
+    blocked = [await tasks.create_task(CreateTaskRequest(**request(i, priority="urgent")))
+               for i in range(1, 26)]
+    caption = await tasks.create_task(CreateTaskRequest(**request(26, include_audio=False)))
+    await worker.ip_ban_breaker.trigger_audio_ban(reason="test")
+
+    async with asyncio.timeout(5):
+        picked, decision = await worker._get_executable_task()
+
+    assert picked.id == caption.task_id and decision is None
+    assert (await tasks.db.get_task(picked.id)).status == TaskStatus.DOWNLOADING
+    assert [(await tasks.get_next_task()).id for _ in blocked] == [task.task_id for task in blocked]
+
+
+@pytest.mark.parametrize("fault", ["probe-error", "probe-cancelled", "claim-ack-cancelled", "setup-error"])
+async def test_dispatch_failure_releases_claim_and_restores_fifo(queue_app, monkeypatch, fault):
+    _, tasks, callbacks, receiver = queue_app
+    worker = DownloadWorker(tasks.db, tasks.settings, tasks, tasks.file_service, callbacks, Mock(),
+                            downloader_manager=Mock())
+    await worker.ip_ban_breaker.restore_state(
+        level=IPBanLevel.AUDIO_BANNED, last_attempt_at=None, failed_attempts=0,
+        banned_at=datetime.now() - timedelta(seconds=tasks.settings.ip_ban_min_wait_before_retry + 60),
+    )
+    first, second = [await tasks.create_task(CreateTaskRequest(**request(i))) for i in (1, 2)]
+    at_failure, blocked = asyncio.Event(), asyncio.Event()
+    attempt = worker.ip_ban_breaker.try_acquire_probe
+    transition = tasks.db.transition_pending_task
+
+    async def interrupted_probe(*args, **kwargs):
+        at_failure.set()
+        if fault == "probe-error":
+            raise RuntimeError("dispatch fault")
+        await blocked.wait()
+        return await attempt(*args, **kwargs)
+
+    async def interrupted_ack(*args, **kwargs):
+        result = await transition(*args, **kwargs)
+        at_failure.set()
+        await blocked.wait()
+        return result
+
+    def broken_setup():
+        raise RuntimeError("dispatch fault")
+
+    if fault.startswith("probe-"):
+        monkeypatch.setattr(worker.ip_ban_breaker, "try_acquire_probe", interrupted_probe)
+    elif fault == "claim-ack-cancelled":
+        monkeypatch.setattr(tasks.db, "transition_pending_task", interrupted_ack)
+    else:
+        monkeypatch.setattr(worker.downloader_manager, "reset_cancel_all", broken_setup)
+
+    if fault.endswith("cancelled"):
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            dispatch = group.create_task(worker._get_executable_task())
+            await at_failure.wait()
+            assert (await tasks.db.get_task(first.task_id)).status == TaskStatus.DOWNLOADING
+            dispatch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await dispatch
+    else:
+        with pytest.raises(RuntimeError, match="dispatch fault"):
+            await worker._get_executable_task()
+
+    restored = await tasks.db.get_task(first.task_id)
+    assert restored.status == TaskStatus.PENDING and restored.started_at is None
+    receiver.assert_not_awaited()
+    assert (await tasks.get_next_task()).id == first.task_id
+    assert (await tasks.get_next_task()).id == second.task_id

@@ -13,6 +13,9 @@ from src.utils.logger import logger
 # 状态变更回调类型：接收一次状态变更的完整上下文，异步执行（通常用于持久化到数据库）。
 OnStateChangeCallback = Callable[[IPBanStateChangeContext], Awaitable[None]]
 
+# A full ban gives audio probes a longer cooldown than subtitle probes.
+FULL_BAN_AUDIO_MIN_WAIT_MULTIPLIER = 2
+
 
 def calculate_ban_recovery_time(
     banned_at: datetime,
@@ -452,6 +455,16 @@ class IPBanCircuitBreaker:
             return
 
         await self.extend_ban(additional_duration)
+
+    def get_probe_min_wait(self, *, include_audio: bool) -> int | None:
+        """Return the shared scheduling threshold, or None if no probe is needed."""
+        if self.current_level == IPBanLevel.FULLY_BANNED and include_audio:
+            return self.MIN_WAIT_BEFORE_RETRY * FULL_BAN_AUDIO_MIN_WAIT_MULTIPLIER
+        if self.current_level == IPBanLevel.NORMAL or (
+            self.current_level == IPBanLevel.AUDIO_BANNED and not include_audio
+        ):
+            return None
+        return self.MIN_WAIT_BEFORE_RETRY
 
     async def try_acquire_probe(
         self, task_type: str, min_wait_override: Optional[int] = None

@@ -511,17 +511,33 @@ class Database:
         updates = ["updated_at = ?"]
         params: list[Any] = [now]
 
-        if video_info is not None:
-            updates.append("video_info = ?")
-            params.append(json.dumps(video_info.to_dict()))
-
-        if has_native_transcript is not None:
-            updates.append("has_native_transcript = ?")
-            params.append(1 if has_native_transcript else 0)
-
-        params.append(video_id)
-
         async with self.transaction():
+            if video_info is not None:
+                data = video_info.to_dict()
+                # The manual audio row is the durable publication marker, including
+                # for older uploads. Keep its identity fields, but refresh other metadata.
+                cursor = await self.execute(
+                    """
+                    SELECT video_info FROM video_resources WHERE video_id = ?
+                      AND EXISTS (SELECT 1 FROM files WHERE video_id = ?
+                                  AND file_type = 'audio' AND upload_source = 'manual')
+                    """,
+                    (video_id, video_id),
+                )
+                row = await cursor.fetchone()
+                if row and row[0]:
+                    published = json.loads(row[0])
+                    for field in ("title", "author"):
+                        if published.get(field):
+                            data[field] = published[field]
+                updates.append("video_info = ?")
+                params.append(json.dumps(data))
+
+            if has_native_transcript is not None:
+                updates.append("has_native_transcript = ?")
+                params.append(1 if has_native_transcript else 0)
+
+            params.append(video_id)
             await self.execute(
                 f"UPDATE video_resources SET {', '.join(updates)} WHERE video_id = ?",
                 tuple(params),
@@ -1275,7 +1291,9 @@ class Database:
                 logger.warning(f"Reset {count} downloading tasks to pending")
             return count
 
-    async def transition_pending_task(self, task_id: str, status: TaskStatus) -> bool:
+    async def transition_pending_task(
+        self, task_id: str, status: TaskStatus, *, started_at: datetime | None = None
+    ) -> bool:
         """Claim or cancel a pending row; only the winning writer may act on it."""
         async with self.transaction():
             cursor = await self.execute(
@@ -1284,9 +1302,20 @@ class Database:
                     started_at = CASE WHEN ? = 'downloading' THEN ? ELSE started_at END
                 WHERE id = ? AND status = 'pending'
                 """,
-                (status.value, status.value, datetime.now(timezone.utc), task_id),
+                (status.value, status.value, started_at or datetime.now(timezone.utc), task_id),
             )
             return cursor.rowcount == 1
+
+    async def release_task_claim(self, task_id: str, started_at: datetime) -> None:
+        """Undo this dispatch's claim only, even if its commit acknowledgement was lost."""
+        async with self.transaction():
+            await self.execute(
+                """
+                UPDATE tasks SET status = 'pending', started_at = NULL
+                WHERE id = ? AND status = 'downloading' AND started_at = ?
+                """,
+                (task_id, started_at),
+            )
 
     # ==================== Callback Operations ====================
 
