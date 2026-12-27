@@ -103,4 +103,5 @@ async def test_socket_timeout_remains_a_network_error_and_closes_transport(test_
         await downloader.fetch_metadata("https://www.youtube.com/watch?v=video000001", "video000001")
     assert raised.value.error_code == ErrorCode.NETWORK_ERROR
     assert raised.value.__cause__ is timeout
-    assert used and closed == [used[0]]
+    (request_http,) = used
+    assert closed.count(request_http) == 1
