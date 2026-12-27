@@ -295,6 +295,9 @@ class CallbackService:
             if transcript_file and not expires_at:
                 expires_at = transcript_file.expires_at
 
+        # 为保持与 docs/guides/webhook-integration.md 既有完整完成/失败回调快照
+        # 完全向后兼容，_send_request 仅在 partial_success=True 时附加 result；
+        # 普通完成与失败载荷保持文档定义的顶层字段和 null。
         payload = CallbackPayload(
             task_id=task.id,
             status=task.status,

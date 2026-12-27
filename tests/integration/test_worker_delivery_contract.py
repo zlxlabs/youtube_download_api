@@ -175,7 +175,7 @@ async def test_committed_delivery_is_the_webhook_and_polling_result(stack, webho
         details = json.loads(saved.failure_details) if saved.failure_details else None
         assert details == ({
             'audio': {'success': False, 'error': {
-                'code': 'RATE_LIMITED', 'message': 'Rate limited by YouTube', 'retry_count': 1,
+                'code': 'RATE_LIMITED', 'message': 'Rate limited by upstream service', 'retry_count': 1,
             }},
             'transcript': {'success': True},
         } if partial else None)
@@ -360,7 +360,7 @@ async def test_completed_result_ignores_legacy_list_details(stack, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('phase', ['download', 'store'])
+@pytest.mark.parametrize('phase', ['download', 'store', 'commit'])
 async def test_transcript_fallback_exception_commits_original_failure(stack, webhook, monkeypatch, phase):
     worker, ytdlp = stack
     ytdlp._downloader.download = AsyncMock(side_effect=DownloadError(ErrorCode.NETWORK_ERROR, 'audio failed'))
@@ -371,7 +371,9 @@ async def test_transcript_fallback_exception_commits_original_failure(stack, web
     ))
     ytdlp._downloader._tikhub_service.fetch_subtitle = AsyncMock(side_effect=write_caption)
     fault = AsyncMock(side_effect=OSError(PRIVATE_DETAIL))
-    if phase == 'store':
+    if phase == 'commit':
+        monkeypatch.setattr(worker, '_update_task_completed_with_retry', fault)
+    elif phase == 'store':
         monkeypatch.setattr(worker.file_service, 'create_file_record', fault)
     else:
         manager = worker.downloader_manager
@@ -393,6 +395,46 @@ async def test_transcript_fallback_exception_commits_original_failure(stack, web
     wire = json.loads(body)
     assert wire['status'] == 'failed' and wire['error']['code'] == 'NETWORK_ERROR'
     worker.notify_service.notify_failed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_third_party_rate_limit_message_is_neutral(stack, webhook):
+    worker, _ = stack
+    manager = worker.downloader_manager
+
+    async def deliver(*, output_dir, include_audio, include_transcript, **kwargs):
+        transcript = output_dir / 'test.en.srt'
+        transcript.write_bytes(b'fixture')
+        return DownloaderResult(
+            True, 'tikhub', VideoMetadata(VIDEO), None, transcript, True,
+            partial_success=True,
+            audio_error_code=ErrorCode.RATE_LIMITED.value,
+            failure_details={'audio': {
+                'requested': True, 'success': False,
+                'http_status_code': 403, 'error_code': ErrorCode.RATE_LIMITED.value,
+            }},
+        )
+
+    third_party = Mock(
+        supports_resource_download=True, is_available=True,
+        download_resources=AsyncMock(side_effect=deliver),
+        fetch_metadata=AsyncMock(return_value={'live_broadcast_content': 'none'}),
+        should_retry=Mock(return_value=False),
+    )
+    third_party.name = 'tikhub'
+    manager.downloaders = [third_party]
+    worker.settings.audio_download_priority = worker.settings.transcript_only_priority = 'tikhub'
+    saved = await run_task(worker)
+    assert saved.status == TaskStatus.COMPLETED and saved.partial_success
+    details = json.loads(saved.failure_details)
+    assert details['audio']['error']['code'] == 'RATE_LIMITED'
+    assert details['audio']['error']['message'] == 'Rate limited by upstream service'
+    assert 'YouTube' not in saved.failure_details
+    wire = await asyncio.wait_for(webhook.get(), timeout=2)
+    assert 'YouTube' not in wire.decode()
+    assert json.loads(wire)['result']['failure_details'] == details
+    assert worker.ip_ban_breaker.get_current_level() == IPBanLevel.NORMAL
+    worker.notify_service.send_ip_ban_notification.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -1042,7 +1042,7 @@ class DownloadWorker:
                 details[resource]["error"] = {
                     "code": code,
                     "message": {
-                        ErrorCode.RATE_LIMITED.value: "Rate limited by YouTube",
+                        ErrorCode.RATE_LIMITED.value: "Rate limited by upstream service",
                         "NO_TRANSCRIPT": "No transcript available",
                     }.get(code, "Requested resource could not be delivered"),
                     "retry_count": task.retry_count,
@@ -1167,6 +1167,21 @@ class DownloadWorker:
                 result = await self._execute_download_with_manager(
                     task, None, None, need_audio=False, need_transcript=True,
                 )
+
+            if probing:
+                await self._analyze_result_and_update_ban(
+                    result["downloader_result"], True, IPBanLevel.FULLY_BANNED, audio_requested=False,
+                )
+                probing = False
+            if result["transcript_file_id"] is None:
+                return False
+
+            result["failure_details"] = self._delivery_failure_details(
+                task, None, result["transcript_file_id"], audio_error_code.value, None,
+            )
+            await self._update_task_completed_with_retry(task.id, result)
+            await self._send_notifications_safe(task, result, transcript_fallback=True)
+            return True
         except DownloadCancelledError:
             logger.info(f"Task {task.id}: Transcript fallback was cancelled")
             return False
@@ -1177,20 +1192,6 @@ class DownloadWorker:
                 await self._trigger_ban_from_error(e, probe_accounted=probing)
             logger.warning(f"Task {task.id}: Transcript fallback failed ({type(e).__name__}): {e}")
             return False
-
-        if probing:
-            await self._analyze_result_and_update_ban(
-                result["downloader_result"], True, IPBanLevel.FULLY_BANNED, audio_requested=False,
-            )
-        if result["transcript_file_id"] is None:
-            return False
-
-        result["failure_details"] = self._delivery_failure_details(
-            task, None, result["transcript_file_id"], audio_error_code.value, None,
-        )
-        await self._update_task_completed_with_retry(task.id, result)
-        await self._send_notifications_safe(task, result, transcript_fallback=True)
-        return True
 
     def _extract_language(self, filepath: Path) -> str:
         """

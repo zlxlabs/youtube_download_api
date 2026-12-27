@@ -67,8 +67,14 @@ async def build_task_result(task: Task, file_service: Optional[FileService]) -> 
     details = json.loads(task.failure_details) if task.partial_success and task.failure_details else None
     has_transcript = task.transcript_file_id is not None
     # 缓存命中的音频请求只持久化所交付文件；可用但未请求的字幕不应被当作不存在。
+    # 只读遍历该视频全部 transcript 记录，跳过首条陈旧记录，不做任何写库或访问时间更新。
     if not has_transcript and task.reused_audio and not task.include_transcript and file_service is not None:
-        has_transcript = await file_service.get_existing_file(task.video_id, FileType.TRANSCRIPT) is not None
+        records = await file_service.db.get_files_by_video(task.video_id)
+        has_transcript = any(
+            record.file_type == FileType.TRANSCRIPT
+            and (file_service.data_dir / record.filepath).exists()
+            for record in records
+        )
     return ResultInfoResponse(
         has_transcript=has_transcript,
         audio_fallback=(
