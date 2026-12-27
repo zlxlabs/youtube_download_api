@@ -24,7 +24,7 @@ dependencies = [
     # Scheduler
     "apscheduler>=3.10.0",
     # Notification
-    "wecom-notifier>=0.3.3",
+    "wecom-notifier[moderation]>=0.3.3",
     # Logging
     "loguru>=0.7.0",
     # HTTP Client
