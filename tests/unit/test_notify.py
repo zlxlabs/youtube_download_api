@@ -8,6 +8,7 @@ disabled service behavior, and WeCom API error handling.
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from secrets import token_hex
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -98,18 +99,46 @@ def notification_service(mock_notifier, mock_db):
 
 
 @pytest.mark.asyncio
-async def test_cdp_notification_methods_send_markdown(notification_service, mock_notifier):
+async def test_cdp_connection_failure_sends_markdown(notification_service, mock_notifier):
     await notification_service.notify_cdp_connection_failed("connection error", "http://cdp:9222")
     assert mock_notifier.send_markdown.call_count == 1
     assert "connection error" in mock_notifier.send_markdown.call_args.kwargs["content"]
 
-    await notification_service.notify_cdp_circuit_breaker_open(3, 2000000000)
-    assert mock_notifier.send_markdown.call_count == 2
-    assert "3" in mock_notifier.send_markdown.call_args.kwargs["content"]
 
-    await notification_service.notify_cdp_recovered()
-    assert mock_notifier.send_markdown.call_count == 3
-    assert "恢复" in mock_notifier.send_markdown.call_args.kwargs["content"]
+_HTTP, _HTTPS = "http", "https"
+_STARTUP_PROXY_USER, _STARTUP_PROXY_PW = "startup-user", "startup-password"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_proxy,https_proxy,debug", [
+    (f"{_HTTP}://{_STARTUP_PROXY_USER}:{_STARTUP_PROXY_PW}@proxy.invalid:8080",
+     f"{_HTTPS}://proxy.invalid:8443", False),
+    (f"{_HTTP}://proxy.invalid:8080",
+     f"{_HTTPS}://{_STARTUP_PROXY_USER}:{_STARTUP_PROXY_PW}@proxy.invalid:8443", True),
+    (f"{_HTTP}://[{_STARTUP_PROXY_USER}:{_STARTUP_PROXY_PW}@invalid", "", False),
+    ("", "", False),
+], ids=["http-auth", "https-auth", "invalid-http", "no-proxy"])
+async def test_startup_payload_reports_proxy_status_without_credentials(
+    notification_service, mock_notifier, monkeypatch, http_proxy, https_proxy, debug,
+):
+    tikhub_key = f"test-tikhub-startup-{token_hex(16)}"
+    monkeypatch.setattr(notification_service, "settings", _make_settings(
+        _env_file=None, debug=debug, http_proxy=http_proxy, https_proxy=https_proxy,
+        tikhub_api_key=tikhub_key,
+    ))
+    monkeypatch.setattr(notification_service, "_get_local_ip", lambda: "127.0.0.1")
+
+    await notification_service.notify_startup(version="1.0.0")
+
+    mock_notifier.send_markdown.assert_called_once()
+    content = mock_notifier.send_markdown.call_args.kwargs["content"]
+    for label, url in (("HTTP", http_proxy), ("HTTPS", https_proxy)):
+        assert f"**{label} 代理**: " + ("已配置" if url else "未配置") in content
+        if url:
+            assert url not in content
+    assert "TikHub API" in content
+    for secret in (_STARTUP_PROXY_USER, _STARTUP_PROXY_PW, tikhub_key[:8], tikhub_key):
+        assert secret not in content
 
 
 class TestNotifyCompleted:

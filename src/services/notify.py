@@ -254,11 +254,7 @@ class NotificationService:
                 moderation_info = self._build_moderation_section()
                 content += moderation_info
 
-            # 网络配置（仅开发环境显示）
-            if self.settings.debug or self.settings.http_proxy or self.settings.https_proxy:
-                network_info = self._build_network_section()
-                if network_info:
-                    content += network_info
+            content += self._build_network_section()
 
             content += "\n---\n✨ 服务已就绪，可以接受请求！"
 
@@ -430,18 +426,14 @@ class NotificationService:
 """
 
     def _build_network_section(self) -> str:
-        """构建网络配置段（仅开发环境）。"""
-        items = []
-
-        if self.settings.http_proxy:
-            items.append(f"> **HTTP 代理**: {self.settings.http_proxy}")
-        if self.settings.https_proxy:
-            items.append(f"> **HTTPS 代理**: {self.settings.https_proxy}")
-        if self.settings.base_url:
+        """构建网络配置段；代理只显示配置状态。"""
+        http_status = "已配置" if self.settings.http_proxy else "未配置"
+        https_status = "已配置" if self.settings.https_proxy else "未配置"
+        items = [f"> **HTTP 代理**: {http_status}", f"> **HTTPS 代理**: {https_status}"]
+        if self.settings.base_url and (
+            self.settings.debug or self.settings.http_proxy or self.settings.https_proxy
+        ):
             items.append(f"> **Base URL**: {self.settings.base_url}")
-
-        if not items:
-            return ""
 
         return "\n### 🌐 网络配置\n" + "\n".join(items) + "\n"
 
@@ -866,99 +858,6 @@ class NotificationService:
 
         except Exception as e:
             logger.error(f"Failed to send CDP connection notification: {e}")
-
-    async def notify_cdp_circuit_breaker_open(
-        self,
-        consecutive_failures: int,
-        open_until_timestamp: float,
-    ) -> None:
-        """
-        发送 CDP 熔断器打开通知。
-
-        Args:
-            consecutive_failures: 连续失败次数
-            open_until_timestamp: 熔断结束时间（Unix 时间戳）
-        """
-        if not self.enabled or not self.notifier:
-            return
-
-        try:
-            # 计算熔断时长
-            import time
-
-            open_duration_min = int((open_until_timestamp - time.time()) / 60)
-
-            # 格式化恢复时间
-            from datetime import datetime
-
-            open_until_dt = datetime.fromtimestamp(open_until_timestamp)
-            recovery_time = open_until_dt.strftime("%Y-%m-%d %H:%M:%S")
-
-            content = f"""# 🚨 CDP 熔断器已打开
-
-**触发原因：**
-连续失败 {consecutive_failures} 次
-
-**熔断时长：**
-{open_duration_min} 分钟
-
-**影响：**
-- CDP 下载器暂停使用
-- 所有任务使用 ytdlp/tikhub
-- 熔断结束后自动恢复
-
-**自动恢复时间：**
-{recovery_time}
-
-**人工干预（可选）：**
-1. 检查并修复 Chrome 连接问题
-2. 确认网络连接正常
-3. 等待自动恢复即可（无需手动操作）
-"""
-
-            self.notifier.send_markdown(
-                webhook_url=self.webhook_url,
-                content=content,
-                mention_all=True,  # 熔断是重要事件，需要 @ 所有人
-            )
-            logger.warning(
-                f"CDP circuit breaker open notification sent: "
-                f"{consecutive_failures} failures, open until {recovery_time}"
-            )
-
-        except Exception as e:
-            logger.error(f"Failed to send CDP circuit breaker notification: {e}")
-
-    async def notify_cdp_recovered(self) -> None:
-        """
-        发送 CDP 恢复通知。
-        """
-        if not self.enabled or not self.notifier:
-            return
-
-        try:
-            content = """# ✅ CDP 下载器已恢复
-
-CDP 熔断器已恢复正常状态，可继续使用。
-
-**状态：**
-- 熔断器：已关闭
-- 下载器：可用
-- 优先级：已恢复为音频下载首选
-
-**下一步：**
-无需手动操作，系统已自动恢复正常。
-"""
-
-            self.notifier.send_markdown(
-                webhook_url=self.webhook_url,
-                content=content,
-                mention_all=False,
-            )
-            logger.info("CDP recovery notification sent")
-
-        except Exception as e:
-            logger.error(f"Failed to send CDP recovery notification: {e}")
 
     # ========== 辅助方法 ==========
 

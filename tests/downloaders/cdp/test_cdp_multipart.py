@@ -42,7 +42,7 @@ from curl_cffi import requests as curl_requests
 project_root = Path(__file__).parent.parent.parent.parent
 sys.path.insert(0, str(project_root))
 
-from src.config import get_settings
+from src.config import Settings, get_settings
 from src.db.models import ErrorCode
 from src.downloaders.cdp import CDPDownloader
 from src.downloaders.cdp.audio_downloader import AudioDownloader
@@ -112,6 +112,9 @@ def _partial(start, end):
         "malformed",
         "total-equals-end",
         "total-less-than-end",
+        "total-unknown",
+        "total-shorter-than-object",
+        "total-longer-than-object",
     ],
 )
 def test_multipart_rejects_unmatched_range_before_writing(multipart, http, monkeypatch, defect):
@@ -131,6 +134,9 @@ def test_multipart_rejects_unmatched_range_before_writing(multipart, http, monke
             # RFC 9110 14.4：数字型完整长度 <= 末字节位置时 Content-Range 无效。
             "total-equals-end": {"Content-Range": f"bytes {start}-{end}/{end}"},
             "total-less-than-end": {"Content-Range": f"bytes {start}-{end}/{end - 49}"},
+            "total-unknown": {"Content-Range": f"bytes {start}-{end}/*"},
+            "total-shorter-than-object": {"Content-Range": f"bytes {start}-{end}/199"},
+            "total-longer-than-object": {"Content-Range": f"bytes {start}-{end}/201"},
         }[defect]
         return status, bad_header, body
 
@@ -188,13 +194,12 @@ def test_multipart_merges_matching_ranges_byte_for_byte(multipart, http):
 @pytest.mark.parametrize(
     "content_range",
     [
-        pytest.param(lambda start, end: f"bytes {start}-{end}/{end + 1}", id="total-after-end"),
-        pytest.param(lambda start, end: f"bytes {start}-{end}/*", id="star-total"),
-        pytest.param(lambda start, end: f"bytes {start:03d}-{end:03d}/{end + 1}", id="leading-zeros"),
+        pytest.param(lambda start, end: f"bytes {start}-{end}/{len(_SOURCE)}", id="exact-total"),
+        pytest.param(lambda start, end: f"bytes {start:03d}-{end:03d}/{len(_SOURCE):04d}", id="leading-zeros"),
     ],
 )
 def test_multipart_accepts_valid_content_range_total(multipart, http, content_range):
-    """合法完整长度（大于末字节、星号、前导零）必须被接受并逐字节合并。"""
+    """只有精确总长（允许前导零）才能通过并逐字节合并。"""
     target, download = multipart
     calls, _ = http(
         lambda start, end: (
@@ -208,6 +213,65 @@ def test_multipart_accepts_valid_content_range_total(multipart, http, content_ra
     assert calls == {"bytes=0-99": 1, "bytes=100-199": 1}
     assert target.read_bytes() == _SOURCE
     assert list(target.parent.iterdir()) == [target]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length", ["approx-only", "exact", "stale-exact", "inconsistent-parts"])
+async def test_audio_download_checks_full_object_length(tmp_path, monkeypatch, length):
+    settings = Settings(
+        _env_file=None, api_key="test-key", cdp_use_curl_cffi=True,
+        cdp_enable_multipart=True, cdp_multipart_min_size=1 << 20,
+    )
+    downloader = AudioDownloader(settings)
+    cutoff = settings.cdp_multipart_min_size
+    source = bytes(range(256)) * (cutoff // 256 + 1)
+    filesize = {"approx-only": None, "stale-exact": cutoff}.get(length, len(source))
+    info = {"url": "https://example.test/audio", "filesize_approx": cutoff, "ext": "webm"}
+    if filesize is not None:
+        info["filesize"] = filesize
+    monkeypatch.setattr(downloader, "_ytdlp_extract_info", lambda *_: info)
+    monkeypatch.setattr(downloader, "_calculate_dynamic_chunks", lambda size: [
+        (0, 0, size // 2 - 1), (1, size // 2, size - 1),
+    ])
+    calls = Counter()
+
+    def get(url, *, headers, **kwargs):
+        assert url == info["url"] and kwargs["stream"] is True
+        requested = headers.get("Range")
+        calls[requested] += 1
+        if requested:
+            start, end = map(int, requested.removeprefix("bytes=").split("-"))
+            total = len(source) + (length == "inconsistent-parts" and start > 0)
+            response = Mock(status_code=206, headers={"Content-Range": f"bytes {start}-{end}/{total}"})
+            response.iter_content.return_value = iter([source[start:end + 1]])
+        else:
+            response = Mock(status_code=200)
+            response.iter_content.return_value = iter([source])
+        return response
+
+    monkeypatch.setattr(curl_requests, "get", get)
+    extracted = await downloader.extract_video_info(
+        "https://example.test/video", "test", tmp_path / "unused.cookies.txt", "task",
+        include_transcript=False,
+    )
+    target = await downloader.download_audio(extracted.audio_info, "test", "task", tmp_path, {})
+
+    assert target.read_bytes() == source
+    assert extracted.audio_info.filesize == filesize
+    assert list(tmp_path.iterdir()) == [target]
+    if length == "approx-only":
+        assert calls == {None: 1}
+    elif length == "stale-exact":
+        assert calls[None] == 1
+        assert calls[f"bytes=0-{cutoff // 2 - 1}"] > 0
+    elif length == "inconsistent-parts":
+        assert calls[None] == 1
+        assert calls[f"bytes={len(source) // 2}-{len(source) - 1}"] > 0
+    else:
+        assert calls == {
+            f"bytes=0-{len(source) // 2 - 1}": 1,
+            f"bytes={len(source) // 2}-{len(source) - 1}": 1,
+        }
 
 
 @pytest.mark.parametrize("size", [97, 103], ids=["short-within-old-tolerance", "long"])

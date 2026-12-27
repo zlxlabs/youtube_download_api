@@ -310,8 +310,7 @@ class HumanBehaviorSimulator:
         3. 观看视频片段（基于视频时长计算，或使用默认值）
         4. 如果是最后一个 Page，暂停视频
         5. 保持页面存活（30-60秒随机）
-        6. 清理 cookie 文件
-        7. 关闭页面
+        6. 关闭页面（最后一个 owned Page 除外）
 
         Args:
             page: Page 对象
@@ -421,15 +420,6 @@ class HumanBehaviorSimulator:
             logger.warning(f"[cdp] Background behavior error for {video_id}: {e}")
 
         finally:
-            # 清理 cookie 文件
-            cookie_file = self.settings.data_dir / "tmp" / f"{task_id}.cookies.txt"
-            if cookie_file.exists():
-                try:
-                    cookie_file.unlink()
-                    logger.debug(f"[cdp] Cleaned up cookie file: {cookie_file}")
-                except Exception as e:
-                    logger.warning(f"[cdp] Failed to clean cookie file: {e}")
-
             # 关闭页面（如果还没被关闭）
             # 注意：如果是最后一个 owned Page，保留它以避免 Chrome 退出
             try:

@@ -15,6 +15,9 @@ from pathlib import Path
 from threading import Thread
 from unittest.mock import MagicMock, patch
 
+import pytest
+import yaml
+
 # Fix Windows encoding
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -23,36 +26,42 @@ if sys.platform == "win32":
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def test_pot_server_env_reaches_yt_dlp_only_for_configured_url(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize(
+    ("enabled", "pot_url", "expected"),
+    [
+        (True, "http://pot-provider:4416", {"base_url": ["http://pot-provider:4416"]}),
+        (False, "http://pot-provider:4416", None),
+        (True, "http://<pot-provider-host>:4416", None),
+        (True, "", None),
+    ],
+)
+def test_pot_server_env_reaches_yt_dlp_only_for_configured_url(
+    monkeypatch, tmp_path: Path, enabled, pot_url, expected,
+):
     from src.config import Settings
     from src.core.downloader import YouTubeDownloader
-    from src.downloaders.pot_health import PotProviderHealthTracker
+    from src.downloaders.cdp.audio_downloader import AudioDownloader
 
-    monkeypatch.setattr(PotProviderHealthTracker, "is_available", lambda self: True)
     video_id = "dQw4w9WgXcQ"
     video_url = f"https://www.youtube.com/watch?v={video_id}"
-    for pot_url, expected in (
-        ("http://pot-provider:4416", {"base_url": ["http://pot-provider:4416"]}),
-        ("http://<pot-provider-host>:4416", None),
-        ("", None),
-    ):
-        monkeypatch.setenv("POT_SERVER_URL", pot_url)
-        settings = Settings(
-            _env_file=None, api_key="test-key", data_dir=tmp_path,
-            cdp_enable_pot_token=True,
-        )
-        downloader = YouTubeDownloader(settings)
-        with patch("src.core.downloader.yt_dlp.YoutubeDL") as ydl:
-            ydl.return_value.__enter__.return_value.extract_info.return_value = {"id": video_id}
-            downloader._extract_info_only(video_url)
+    monkeypatch.setenv("POT_SERVER_URL", pot_url)
+    settings = Settings(
+        _env_file=None, api_key="test-key", data_dir=tmp_path, cookie_file=None,
+        cdp_enable_pot_token=enabled,
+    )
+    downloader = YouTubeDownloader(settings)
+    with patch("src.core.downloader.yt_dlp.YoutubeDL") as ydl:
+        ydl.return_value.__enter__.return_value.extract_info.return_value = {"id": video_id}
+        downloader._extract_info_only(video_url)
 
-        ydl.assert_called_once()
-        (opts,) = ydl.call_args.args
-        provider_key = "youtubepot-bgutilhttp"
+    ydl.assert_called_once()
+    (opts,) = ydl.call_args.args
+    provider_key = "youtubepot-bgutilhttp"
+    for extractor_args in (opts["extractor_args"], AudioDownloader(settings)._build_extractor_args()):
         if expected is None:
-            assert provider_key not in opts["extractor_args"]
+            assert provider_key not in extractor_args
         else:
-            assert opts["extractor_args"][provider_key] == expected
+            assert extractor_args[provider_key] == expected
 
 
 def test_production_config_checker_probes_compose_pot_only_on_published_port(tmp_path: Path):
@@ -176,6 +185,16 @@ def test_production_config_checker_defaults_missing_or_empty_pot_port(tmp_path: 
             get.assert_called_once_with(
                 "http://127.0.0.1:4416/ping", timeout=10.0, trust_env=False
             )
+
+
+def test_production_compose_publishes_pot_on_loopback_and_uses_env_file_timezone():
+    root = Path(__file__).resolve().parents[2]
+    path = root / "docker/docker-compose.prod.yml"
+    services = yaml.safe_load(path.read_text(encoding="utf-8"))["services"]
+    assert services["pot-provider"]["ports"] == ["127.0.0.1:${POT_PORT:-4416}:4416"]
+    app = services["youtube-api"]
+    assert "../.env" in app["env_file"]
+    assert not any(key.split("=", 1)[0] == "TZ" for key in app.get("environment", {}))
 
 
 def test_cdp_downloader_has_no_manual_pot_request_bypass():

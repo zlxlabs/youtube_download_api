@@ -78,7 +78,7 @@ class Settings(BaseSettings):
         default=600, ge=10, description="Maximum interval between audio/mixed tasks (seconds)"
     )
 
-    # 向后兼容：保留旧配置名称，映射到音频间隔
+    # 兼容旧部署的输入；任务调度只使用上面的分级间隔。
     task_interval_min: int = Field(
         default=60, ge=5, description="Minimum interval between tasks (seconds) - deprecated, use audio_interval_min"
     )
@@ -164,28 +164,8 @@ class Settings(BaseSettings):
         description="Use curl_cffi for TLS fingerprinting",
     )
 
-    # 健康检查
-    cdp_health_check_interval: int = Field(
-        default=300,
-        ge=60,
-        le=3600,
-        description="CDP health check interval in seconds",
-    )
-
-    cdp_connection_retry: int = Field(
-        default=3,
-        ge=1,
-        le=5,
-        description="Number of CDP connection retries",
-    )
-
-    # CDP 专用熔断器配置（组件级，第一层）
-    # 系统对 CDP 有两层熔断器（有意设计，非冗余）：
-    #   1) 本组 CDP_CIRCUIT_* -> CDP 自带组件级熔断器（src/downloaders/cdp/downloader.py）
-    #      由健康检查（浏览器/cookie 可达性）+ 下载结果共同驱动，负责企微告警与 /health 状态。
-    #   2) 下方 CIRCUIT_BREAKER_* -> manager 编排级熔断器（src/downloaders/circuit_breaker.py）
-    #      三个下载器（cdp/ytdlp/tikhub）共用，决定何时降级切换。
-    # 阈值默认 CDP 组件级(3) < 编排级(5)，故 CDP 组件级通常先跳闸。
+    # CDP 地址级保护：只统计 connect_over_cdp 一类的连接失败，用于地址故障转移。
+    # 下载器级降级由 manager 的 CIRCUIT_BREAKER_* 控制。
     cdp_circuit_failure_threshold: int = Field(
         default=3,
         ge=1,
@@ -200,27 +180,12 @@ class Settings(BaseSettings):
         description="CDP circuit breaker: timeout in seconds (default: 30 minutes)",
     )
 
-    cdp_circuit_half_open_success: int = Field(
-        default=2,
-        ge=1,
-        le=5,
-        description="CDP circuit breaker: success threshold in half-open state",
-    )
-
     # 企微通知频率限制
     cdp_notify_cooldown: int = Field(
         default=3600,
         ge=300,
         le=86400,
         description="CDP connection failure notification cooldown in seconds",
-    )
-
-    # 连接池配置（预留）
-    cdp_max_connections: int = Field(
-        default=1,
-        ge=1,
-        le=10,
-        description="CDP max connections (currently only 1 is supported)",
     )
 
     # 转码配置
@@ -281,19 +246,6 @@ class Settings(BaseSettings):
         ge=20,
         le=600,
         description="Maximum page alive duration before closing (seconds)",
-    )
-
-    cdp_scroll_probability: float = Field(
-        default=0.8,
-        ge=0.0,
-        le=1.0,
-        description="[DEPRECATED] Probability of scrolling the page (0.0-1.0) - now handled internally with realistic behavior layering",
-    )
-    cdp_pause_probability: float = Field(
-        default=0.2,
-        ge=0.0,
-        le=1.0,
-        description="[DEPRECATED] Probability of pausing/resuming video (0.0-1.0) - video is now always paused after watching (for the last page)",
     )
 
     # CDP 视频播放时长控制（基于视频总时长的智能计算）

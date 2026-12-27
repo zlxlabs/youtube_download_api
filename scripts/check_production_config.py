@@ -13,7 +13,9 @@ from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlsplit
 
+from dotenv import dotenv_values
 from dotenv.parser import parse_stream
+from pydantic import ConfigDict, TypeAdapter
 
 # 添加 src 目录到 Python 路径
 project_root = Path(__file__).parent.parent
@@ -25,6 +27,8 @@ except ImportError:
     print("❌ 缺少 httpx 模块")
     print("   请安装: pip install httpx")
     sys.exit(1)
+
+from src.config import Settings
 
 
 class ProductionConfigChecker:
@@ -45,16 +49,13 @@ class ProductionConfigChecker:
             sys.exit(1)
 
         print(f"📄 加载配置文件: {self.env_file}")
-        with open(self.env_file, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    key, value = line.split("=", 1)
-                    key = key.strip()
-                    if key != "POT_PORT":
-                        self.config[key] = value.strip()
+        with self.env_file.open(encoding="utf-8") as f:
+            self.config = {
+                key.upper(): value for key, value in dotenv_values(stream=f).items()
+                if value is not None and key.upper() != "POT_PORT"
+            }
 
-            # POT_PORT 只由 dotenv 解析；错误绑定没有 key，须用原文识别赋值。
+            # POT_PORT 是 Compose 发布参数，保持字面值和严格的语法检查。
             f.seek(0)
             for binding in parse_stream(f):
                 if binding.error and re.match(
@@ -118,14 +119,12 @@ class ProductionConfigChecker:
             )
             if response.status_code == 200:
                 print(f"✅ PO Token 服务连接成功 (HTTP {response.status_code})")
-                print(f"   响应内容: {response.text[:100]}")
                 return True
             else:
                 self.warnings.append(
                     f"PO Token 服务返回异常状态码: {response.status_code}"
                 )
                 print(f"⚠️  返回状态码: {response.status_code}")
-                print(f"   响应内容: {response.text[:200]}")
                 return False
         except httpx.ConnectTimeout:
             self.issues.append("PO Token 服务连接超时")
@@ -139,13 +138,14 @@ class ProductionConfigChecker:
             print(f"   docker exec youtube-api curl -v {pot_url}/ping")
             return False
         except httpx.ConnectError as e:
-            self.issues.append(f"无法连接到 PO Token 服务: {e}")
+            self.issues.append("无法连接到 PO Token 服务")
             print(f"❌ 连接失败: {type(e).__name__}")
-            print(f"   错误详情: {e}")
             return False
         except Exception as e:
-            self.issues.append(f"测试 PO Token 服务时出错: {e}")
-            print(f"❌ 未知错误: {e}")
+            # HTTP 客户端的错误文本可能包含代理配置值。
+            error_type = type(e).__name__
+            self.issues.append(f"测试 PO Token 服务时出错: {error_type}")
+            print(f"PO Token 服务探测失败: {error_type}")
             return False
 
     def check_cookie_file(self) -> bool:
@@ -252,37 +252,52 @@ class ProductionConfigChecker:
 
         return found
 
+    def _task_intervals(self):
+        for kind, targets in (("AUDIO", (600, 1800)), ("TRANSCRIPT", (30, 60))):
+            values = []
+            for bound in ("MIN", "MAX"):
+                key = f"{kind}_INTERVAL_{bound}"
+                field = Settings.model_fields[key.lower()]
+                adapter = TypeAdapter(
+                    field.rebuild_annotation(), config=ConfigDict(hide_input_in_errors=True)
+                )
+                values.append(adapter.validate_python(self.config.get(key, field.default)))
+            minimum, maximum = values
+            target_min, target_max = targets
+            advice = ()
+            if minimum < target_min or maximum < target_max:
+                advice = (
+                    f"{kind}_INTERVAL_MIN={max(minimum, target_min)}",
+                    f"{kind}_INTERVAL_MAX={max(maximum, target_max)}",
+                )
+            yield kind, minimum, maximum, advice
+
     def check_task_interval(self) -> bool:
-        """检查任务间隔配置"""
+        """检查指定 .env 中的分级任务间隔。"""
         self.print_header("检查任务间隔配置")
 
-        min_interval = int(self.config.get("TASK_INTERVAL_MIN", "0"))
-        max_interval = int(self.config.get("TASK_INTERVAL_MAX", "0"))
+        keys = self.config.keys()
+        if keys & {"TASK_INTERVAL_MIN", "TASK_INTERVAL_MAX"} and not keys & {
+            "AUDIO_INTERVAL_MIN", "AUDIO_INTERVAL_MAX",
+            "TRANSCRIPT_INTERVAL_MIN", "TRANSCRIPT_INTERVAL_MAX",
+        }:
+            warning = (
+                "TASK_INTERVAL_MIN/MAX 已废弃，不影响实际任务间隔；当前使用默认值。"
+                "请迁移到 AUDIO_INTERVAL_MIN/MAX 和 TRANSCRIPT_INTERVAL_MIN/MAX。"
+            )
+            self.warnings.append(warning)
+            print(warning)
 
-        print(f"当前配置:")
-        print(f"  最小间隔: {min_interval} 秒 ({min_interval / 60:.1f} 分钟)")
-        print(f"  最大间隔: {max_interval} 秒 ({max_interval / 60:.1f} 分钟)")
-
-        # 评估配置
-        if min_interval < 300:
-            self.warnings.append(f"最小间隔太短: {min_interval} 秒")
-            print(f"\n⚠️  最小间隔 {min_interval}s 可能太短")
-            print("   建议: 至少 300 秒（5 分钟）")
-            return False
-
-        if max_interval < 900:
-            self.warnings.append(f"最大间隔太短: {max_interval} 秒")
-            print(f"⚠️  最大间隔 {max_interval}s 可能太短")
-            print("   建议: 至少 1800 秒（30 分钟）")
-
-        # 针对"有时失败"的情况，给出更保守的建议
-        if min_interval < 600:
-            print(f"\n💡 针对当前'有时成功有时失败'的情况:")
-            print(f"   建议进一步增加间隔:")
-            print(f"   TASK_INTERVAL_MIN=600   # 10 分钟")
-            print(f"   TASK_INTERVAL_MAX=1800  # 30 分钟")
-
-        return True
+        ok = True
+        for kind, minimum, maximum, advice in self._task_intervals():
+            label = f"{kind}_INTERVAL_MIN/MAX"
+            print(f"  {label}: {minimum}-{maximum} 秒")
+            if advice:
+                warning = f"{label} 可能不够保守: {minimum}-{maximum} 秒"
+                self.warnings.append(warning)
+                print(f"  {warning}")
+                ok = False
+        return ok
 
     def check_proxy(self) -> bool:
         """检查代理配置"""
@@ -291,13 +306,10 @@ class ProductionConfigChecker:
         http_proxy = self.config.get("HTTP_PROXY", "")
         https_proxy = self.config.get("HTTPS_PROXY", "")
 
-        if http_proxy or https_proxy:
-            print("✓ 已配置代理")
-            if http_proxy:
-                print(f"  HTTP_PROXY: {http_proxy}")
-            if https_proxy:
-                print(f"  HTTPS_PROXY: {https_proxy}")
-        else:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY"):
+            status = "已配置" if self.config.get(key) else "未配置"
+            print(f"  {key}: {status}")
+        if not (http_proxy or https_proxy):
             print("ℹ️  未配置代理")
             print("\n如果服务器 IP 被 YouTube 限制，建议配置代理:")
             print("  HTTP_PROXY=http://proxy-server:port")
@@ -311,8 +323,7 @@ class ProductionConfigChecker:
 
         api_key = self.config.get("TIKHUB_API_KEY", "")
         if api_key:
-            print(f"✓ 已配置 TikHub API Key")
-            print(f"  Key: {api_key[:20]}...")
+            print("已配置 TikHub API Key")
 
             # 提示可能的配额限制
             print("\n💡 TikHub API 注意事项:")
@@ -355,16 +366,15 @@ class ProductionConfigChecker:
                     break
 
         # 2. 间隔时间
-        min_interval = int(self.config.get("TASK_INTERVAL_MIN", "0"))
-        max_interval = int(self.config.get("TASK_INTERVAL_MAX", "0"))
-        if min_interval < 600 or max_interval < 1800:
-            possible_causes.append(
-                (
-                    "🟡 中",
-                    f"任务间隔可能不够保守 (当前: {min_interval}-{max_interval}s)",
-                    "增加到 600-1800 秒",
+        for kind, minimum, maximum, advice in self._task_intervals():
+            if advice:
+                possible_causes.append(
+                    (
+                        "中",
+                        f"{kind}_INTERVAL_MIN/MAX 可能不够保守 (当前: {minimum}-{maximum}s)",
+                        "；".join(advice),
+                    )
                 )
-            )
 
         # 3. PO Token 不稳定
         pot_url = self.config.get("POT_SERVER_URL", "")
@@ -430,15 +440,14 @@ class ProductionConfigChecker:
             )
 
         # Step 2: 增加任务间隔
-        min_interval = int(self.config.get("TASK_INTERVAL_MIN", "0"))
-        if min_interval < 600:
+        interval_edits = [edit for _, _, _, advice in self._task_intervals() for edit in advice]
+        if interval_edits:
             steps.append(
                 (
                     "2. 增加任务间隔时间",
                     [
-                        "编辑仓库根目录的 .env 文件",
-                        "修改: TASK_INTERVAL_MIN=600",
-                        "修改: TASK_INTERVAL_MAX=1800",
+                        f"编辑 {self.env_file}",
+                        *interval_edits,
                         "重启服务应用配置",
                     ],
                 )

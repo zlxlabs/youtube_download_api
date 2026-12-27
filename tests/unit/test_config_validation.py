@@ -6,6 +6,8 @@ detects contradictory or suspicious configurations.
 """
 
 import os
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -43,6 +45,42 @@ def test_env_example_port_matches_base_url(monkeypatch):
     settings = Settings(_env_file=example)
 
     assert settings.port == urlsplit(settings.base_url).port == 8000
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_removed_cdp_fields_are_ignored_by_settings(tmp_path, legacy):
+    env_file = tmp_path / ".env"
+    env_file.write_text("CDP_PAUSE_PROBABILITY=10\n" if legacy else "", encoding="utf-8")
+    env = {name: os.environ[name] for name in ("SYSTEMROOT",) if name in os.environ}
+    env.update(API_KEY="test-key", ENV_FILE=str(env_file))
+    if legacy:
+        env.update(CDP_CONNECTION_RETRY="0", CDP_MAX_CONNECTIONS="50", CDP_SCROLL_PROBABILITY="-1")
+    code = """
+from pydantic import ValidationError
+from src.config import Settings
+
+settings = Settings()
+for name in (
+    'cdp_connection_retry', 'cdp_max_connections',
+    'cdp_scroll_probability', 'cdp_pause_probability',
+):
+    assert name not in Settings.model_fields
+    assert not hasattr(settings, name)
+
+try:
+    Settings(cdp_circuit_failure_threshold=0, cdp_circuit_timeout=299)
+except ValidationError as error:
+    assert {item['loc'] for item in error.errors()} == {
+        ('cdp_circuit_failure_threshold',), ('cdp_circuit_timeout',),
+    }
+else:
+    raise AssertionError('supported CDP circuit settings must still be validated')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2],
+        env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 class TestConfigValidation:
