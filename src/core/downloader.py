@@ -11,6 +11,7 @@ import asyncio
 import re
 import threading
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -197,15 +198,11 @@ class YouTubeDownloader:
         """
         self.settings = settings
         self._ytdlp_logger = YtDlpLogger()
-        self._base_opts = self._build_base_opts()
         self._tikhub_service = TikHubService(settings)
 
         # 取消机制：使用 threading.Event 实现跨线程取消
         # 在 progress_hook 中检查此标志，实现下载阶段的快速取消
         self._cancel_event = threading.Event()
-
-        # 输出风控绕过配置状态
-        self._log_anti_bot_config()
 
     def cancel(self) -> None:
         """
@@ -273,80 +270,40 @@ class YouTubeDownloader:
         if self.settings.http_proxy:
             opts["proxy"] = self.settings.http_proxy
 
-        # Cookie configuration - 智能选择最佳 Cookie
-        cookie_path = self._select_best_cookie()
-        if cookie_path:
-            opts["cookiefile"] = str(cookie_path)
-            logger.info(f"[ytdlp] Using cookie file: {cookie_path}")
-
-        # PO Token Provider 配置
-        #
-        # yt-dlp extractor_args Python API 格式（与 CLI 解析结果一致）：
-        # - 键: extractor 名称（如 "youtube", "youtubepot-bgutilhttp"）
-        # - 值: 嵌套字典 {参数名: [参数值列表]}
-        #
-        # 参考: bgutil-ytdlp-pot-provider README
-        #
-        # 2024.12 更新：YouTube web 客户端已强制使用 SABR 协议，
-        # 导致常规 HTTP 格式不可用 (yt-dlp#12482)。
-        #
-        # 客户端选择策略：
-        # - web_creator 优先：支持 cookies + PO Token，兼容性好
-        # - ios 备选：不需要认证，速度快
-        # 注意：tv_embedded 已被 yt-dlp 废弃（2026.03+）
-        #
-        # player_js_version=actual: 使用实际的 player.js 版本而非缓存版本
-        # 这有助于解决 YouTube 更新 player.js 后的兼容性问题
-        if self.settings.cookie_file:
-            # 有 cookies 时，web_creator 优先（支持 cookies + PO Token）
-            # 注意：tv_embedded 已被 yt-dlp 废弃，不再使用
-            youtube_args = {
-                "player_client": ["web_creator"],
-                "player_js_version": ["actual"],
-            }
-        else:
-            # 无 cookies 时，ios 优先（不需要认证），web_creator 备选
-            # 注意：tv_embedded 已被 yt-dlp 废弃，不再使用
-            youtube_args = {
-                "player_client": ["ios", "web_creator"],
-                "player_js_version": ["actual"],
-            }
-
-        extractor_args: Dict[str, Any] = {"youtube": youtube_args}
-
-        # 仅在 PO Token 功能启用且 pot-provider 健康时注入 bgutil 配置
-        # pot-provider 不可用时注入此配置会导致 yt-dlp 的 bgutil 插件
-        # 无限重试获取 PO Token，最终耗尽任务超时时间
-        if self.settings.cdp_enable_pot_token and self.settings.pot_server_url:
-            from src.downloaders.pot_health import PotProviderHealthTracker
-            tracker = PotProviderHealthTracker.get_instance()
-            if tracker.is_available():
-                extractor_args["youtubepot-bgutilhttp"] = {
-                    "base_url": [self.settings.pot_server_url],
-                }
-            else:
-                logger.warning(
-                    f"[ytdlp] Skipping bgutil config: "
-                    f"pot-provider unavailable (failures: {tracker.consecutive_failures})"
-                )
-
-        opts["extractor_args"] = extractor_args
+        opts.update(self._build_extraction_opts(self.settings))
 
         # 启用远程组件下载，用于解决 n challenge
         # 这允许 deno 下载所需的 npm 包来解决 YouTube 的 JS 挑战
         # 格式必须是 set，包含 "ejs:github" 或 "ejs:npm"
         opts["remote_components"] = {"ejs:github"}
-
-        # 记录 PO Token 配置信息
-        logger.debug(
-            f"[POT Config] youtube_args={youtube_args}, "
-            f"pot_server={self.settings.pot_server_url}, "
-            f"cookie_file={self.settings.cookie_file or 'None'}"
-        )
-
         return opts
 
-    def _select_best_cookie(self) -> Optional[Path]:
+    @staticmethod
+    def _build_extraction_opts(settings: Settings) -> dict[str, Any]:
+        """Resolve cookies and extractor settings for one YoutubeDL call."""
+        opts: dict[str, Any] = {}
+        cookie_path = YouTubeDownloader._select_best_cookie(settings)
+        if cookie_path:
+            # YoutubeDL saves its cookiejar on exit. Only the private stream is writable.
+            opts["cookiefile"] = StringIO(cookie_path.read_text(encoding="utf-8"))
+
+        youtube_args = {
+            "player_client": ["web_creator"] if cookie_path else ["ios", "web_creator"],
+            "player_js_version": ["actual"],
+        }
+        extractor_args: Dict[str, Any] = {"youtube": youtube_args}
+        if settings.cdp_enable_pot_token and settings.pot_server_url:
+            extractor_args["youtubepot-bgutilhttp"] = {
+                "base_url": [settings.pot_server_url],
+            }
+        opts["extractor_args"] = extractor_args
+        logger.debug(
+            f"[POT Config] extractor_args={extractor_args}, cookie_file={cookie_path}"
+        )
+        return opts
+
+    @staticmethod
+    def _select_best_cookie(settings: Settings) -> Optional[Path]:
         """
         智能选择最佳 Cookie 文件。
 
@@ -366,9 +323,9 @@ class YouTubeDownloader:
         import time
 
         # 1. 检查 CDP 共享 Cookie（优先）
-        shared_cookie_path = self.settings.data_dir / "latest_cookies.txt"
+        shared_cookie_path = settings.data_dir / "latest_cookies.txt"
 
-        if shared_cookie_path.exists():
+        if shared_cookie_path.is_file():
             # 检查文件新鲜度（5分钟内认为有效）
             file_age = time.time() - shared_cookie_path.stat().st_mtime
             max_age = 300  # 5分钟
@@ -391,9 +348,9 @@ class YouTubeDownloader:
                 )
 
         # 2. 降级到静态 Cookie 文件
-        if self.settings.cookie_file:
-            static_cookie_path = Path(self.settings.cookie_file)
-            if static_cookie_path.exists():
+        if settings.cookie_file:
+            static_cookie_path = Path(settings.cookie_file)
+            if static_cookie_path.is_file():
                 logger.info(
                     "[ytdlp] Using static cookie file",
                     extra={
@@ -411,51 +368,6 @@ class YouTubeDownloader:
         # 3. 无可用 Cookie
         logger.debug("[ytdlp] No cookie file available")
         return None
-
-    def _log_anti_bot_config(self) -> None:
-        """
-        输出风控绕过配置状态日志。
-
-        在初始化时调用，明确显示 TLS、Cookie、PO Token 三者的配置状态。
-        """
-        # TLS 指纹模拟状态
-        impersonate_target = self._base_opts.get("impersonate")
-        if impersonate_target:
-            tls_status = f"✓ Enabled (target={impersonate_target})"
-        else:
-            tls_status = "✗ Disabled"
-
-        # Cookie 状态
-        cookie_file = self._base_opts.get("cookiefile")
-        if cookie_file:
-            cookie_path = Path(cookie_file)
-            if cookie_path.exists():
-                cookie_status = f"✓ Loaded ({cookie_file})"
-            else:
-                cookie_status = f"✗ File not found ({cookie_file})"
-        else:
-            cookie_status = "✗ Not configured"
-
-        # PO Token Provider 状态
-        extractor_args = self._base_opts.get("extractor_args", {})
-        pot_config = extractor_args.get("youtubepot-bgutilhttp", {})
-        pot_base_url = pot_config.get("base_url", [None])[0]
-        if pot_base_url:
-            pot_status = f"✓ Configured ({pot_base_url})"
-        else:
-            pot_status = "✗ Not configured"
-
-        # Player Client 策略
-        youtube_args = extractor_args.get("youtube", {})
-        player_clients = youtube_args.get("player_client", [])
-
-        logger.info("=" * 60)
-        logger.info("Anti-Bot Configuration Status:")
-        logger.info(f"  TLS Impersonate : {tls_status}")
-        logger.info(f"  Cookie File     : {cookie_status}")
-        logger.info(f"  PO Token Server : {pot_status}")
-        logger.info(f"  Player Clients  : {player_clients}")
-        logger.info("=" * 60)
 
     async def download(
         self,
@@ -497,14 +409,11 @@ class YouTubeDownloader:
         # Ensure output directory exists
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Build options for this download
-        opts = self._build_download_opts(output_dir, progress_callback)
-
         try:
             # Step 1: Download audio in thread pool
             loop = asyncio.get_event_loop()
             audio_result = await loop.run_in_executor(
-                None, self._do_download, video_url, opts, output_dir
+                None, self._do_download, video_url, output_dir, progress_callback
             )
 
             # 下载完成后再次检查取消标志
@@ -689,10 +598,7 @@ class YouTubeDownloader:
         logger.info(f"[POT] Extracting info for: {video_url}")
 
         # Build minimal options for info extraction
-        opts = {
-            **self._base_opts,
-            "skip_download": True,
-        }
+        opts = {**self._build_base_opts(), "skip_download": True}
 
         with yt_dlp.YoutubeDL(opts) as ydl:
             logger.info("[POT] Calling extract_info (info only, no download)")
@@ -741,7 +647,7 @@ class YouTubeDownloader:
             Dictionary of yt-dlp options.
         """
         opts = {
-            **self._base_opts,
+            **self._build_base_opts(),
             "outtmpl": {
                 "default": str(output_dir / "%(id)s.%(ext)s"),
             },
@@ -781,7 +687,10 @@ class YouTubeDownloader:
         return opts
 
     def _do_download(
-        self, video_url: str, opts: dict[str, Any], output_dir: Path
+        self,
+        video_url: str,
+        output_dir: Path,
+        progress_callback: Optional[Callable[[int], None]],
     ) -> _AudioDownloadResult:
         """
         执行音频下载（在线程池中运行）。
@@ -794,12 +703,13 @@ class YouTubeDownloader:
 
         Args:
             video_url: YouTube video URL.
-            opts: yt-dlp options.
             output_dir: Output directory.
+            progress_callback: Progress callback function.
 
         Returns:
             _AudioDownloadResult with video info, audio path, and raw info for subtitle fetch.
         """
+        opts = self._build_download_opts(output_dir, progress_callback)
         logger.info(f"[POT] Starting download for: {video_url}")
         logger.debug(
             f"[POT] yt-dlp extractor_args: {opts.get('extractor_args', {})}"
@@ -1043,7 +953,8 @@ async def get_video_info(video_url: str, settings: Settings) -> VideoInfo:
         loop = asyncio.get_event_loop()
 
         def extract_info() -> dict[str, Any]:
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            extraction_opts = {**opts, **YouTubeDownloader._build_extraction_opts(settings)}
+            with yt_dlp.YoutubeDL(extraction_opts) as ydl:
                 info = ydl.extract_info(video_url, download=False)
                 return info if info else {}
 

@@ -383,17 +383,9 @@ class AudioDownloader:
         """Configure the optional bgutil provider without overriding yt-dlp client defaults."""
         args: Dict[str, Any] = {}
         if self.settings.cdp_enable_pot_token and self.settings.pot_server_url:
-            from src.downloaders.pot_health import PotProviderHealthTracker
-            tracker = PotProviderHealthTracker.get_instance()
-            if tracker.is_available():
-                args["youtubepot-bgutilhttp"] = {
-                    "base_url": [self.settings.pot_server_url],
-                }
-            else:
-                logger.warning(
-                    f"[{self.downloader_name}] Skipping bgutil config injection: "
-                    f"pot-provider unavailable (failures: {tracker.consecutive_failures})"
-                )
+            args["youtubepot-bgutilhttp"] = {
+                "base_url": [self.settings.pot_server_url],
+            }
         return args
 
     def _build_base_opts(self) -> Dict[str, Any]:
