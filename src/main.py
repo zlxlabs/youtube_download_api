@@ -261,6 +261,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         minutes=1,
         id="recover_pending_callbacks",
         next_run_time=datetime.now(timezone.utc),
+        misfire_grace_time=None,
+        coalesce=True,
     )
     scheduler.start()
     yield

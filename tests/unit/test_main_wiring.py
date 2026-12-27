@@ -102,6 +102,8 @@ async def test_lifespan_wires_single_shared_downloader_manager(
         callback_job = main_module.scheduler.get_job("recover_pending_callbacks")
         assert callback_job is not None
         assert callback_job.trigger.interval.total_seconds() == 60
+        assert callback_job.misfire_grace_time is None
+        assert callback_job.coalesce is True
         assert callback_job.func.__self__ is main_module.callback_service
 
 
