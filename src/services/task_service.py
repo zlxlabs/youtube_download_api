@@ -706,8 +706,15 @@ class TaskService:
                 try:
                     cancelled = await self.db.transition_pending_task(task_id, TaskStatus.CANCELLED)
                 except asyncio.CancelledError:
-                    # SQLite may have committed before cancellation interrupted acknowledgement.
-                    task = await self.db.get_task(task_id)
+                    # COMMIT may have won. Finish checking before exposing the heap,
+                    # even if shutdown interrupts the HTTP coroutine a second time.
+                    lookup = asyncio.create_task(self.db.get_task(task_id))
+                    while not lookup.done():
+                        try:
+                            await asyncio.shield(lookup)
+                        except asyncio.CancelledError:
+                            continue
+                    task = lookup.result()
                     if task is None or task.status == TaskStatus.CANCELLED:
                         queue.discard(task_id)
                     raise

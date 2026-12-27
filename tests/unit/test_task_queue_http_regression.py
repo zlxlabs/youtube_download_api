@@ -306,12 +306,21 @@ async def test_delete_while_scan_holds_deferred_entries(stack, monkeypatch):
     assert tasks.task_queue.empty()
 
 
-@pytest.mark.parametrize("committed", [True, False])
-async def test_scan_restore_waits_for_delete_outcome(stack, monkeypatch, committed):
+@pytest.mark.parametrize("outcome", ["commit", "rollback", "cancelled_ack"])
+async def test_scan_restore_waits_for_delete_outcome(stack, monkeypatch, outcome):
     client, tasks, worker, _ = stack
     created = await tasks.create_task(CreateTaskRequest(**request(1)))
     scanning, awaiting_ack, acknowledge = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    lookup_started, release_lookup = asyncio.Event(), asyncio.Event()
+    committed = outcome != "rollback"
     transition = tasks.db.transition_pending_task
+    get_task = tasks.db.get_task
+
+    async def lookup(task_id):
+        if awaiting_ack.is_set() and not lookup_started.is_set():
+            lookup_started.set()
+            await release_lookup.wait()
+        return await get_task(task_id)
 
     async def scan(*args, **kwargs):
         scanning.set()
@@ -332,6 +341,8 @@ async def test_scan_restore_waits_for_delete_outcome(stack, monkeypatch, committ
 
     monkeypatch.setattr(worker, "_check_ip_ban_and_decide", scan)
     monkeypatch.setattr(tasks.db, "transition_pending_task", cancel_with_held_ack)
+    if outcome == "cancelled_ack":
+        monkeypatch.setattr(tasks.db, "get_task", lookup)
     async with asyncio.timeout(5), asyncio.TaskGroup() as group:
         dispatch = group.create_task(worker._get_executable_task())
         await scanning.wait()
@@ -343,8 +354,17 @@ async def test_scan_restore_waits_for_delete_outcome(stack, monkeypatch, committ
         # Even after a SQLite commit but before acknowledgement, the cancelled
         # entry may never reappear. On rollback the same FIFO entry must survive.
         assert tasks.task_queue.empty()
-        acknowledge.set()
-    assert deletion.result().status_code == (200 if committed else 503)
+        if outcome == "cancelled_ack":
+            deletion.cancel()
+            await lookup_started.wait()
+            deletion.cancel()
+            release_lookup.set()
+            with pytest.raises(asyncio.CancelledError):
+                await deletion
+        else:
+            acknowledge.set()
+    if outcome != "cancelled_ack":
+        assert deletion.result().status_code == (200 if committed else 503)
     saved = await tasks.db.get_task(created.task_id)
     if committed:
         assert saved.status == TaskStatus.CANCELLED and tasks.task_queue.empty()
