@@ -1,6 +1,7 @@
 """HTTP queue and dispatch contracts backed by real SQLite."""
 
 import asyncio
+import sqlite3
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -20,6 +21,7 @@ from src.downloaders.exceptions import DownloaderError
 from src.services import task_service
 from src.services.callback_service import CallbackService
 from src.services.task_service import TaskService
+from src.utils.logger import logger
 
 pytestmark = pytest.mark.asyncio
 
@@ -134,6 +136,7 @@ async def test_cancelled_retry_timer_does_not_requeue(stack, monkeypatch):
     created = await tasks.create_task(CreateTaskRequest(**request(1)))
     claimed, _ = await worker._get_executable_task()
     assert claimed.id == created.task_id
+    worker._running = True
     loop = asyncio.get_running_loop()
     with monkeypatch.context() as patch:
         scheduler = Mock()
@@ -147,6 +150,121 @@ async def test_cancelled_retry_timer_does_not_requeue(stack, monkeypatch):
     await expire_retry()
     assert tasks.task_queue.empty()
     assert (await tasks.db.get_task(claimed.id)).status == TaskStatus.CANCELLED
+
+
+@pytest.mark.parametrize(("cancelled", "delays"), [
+    (False, [1]),
+    (True, [1]),
+    (False, [1, 2, 4, 8, 16, 30, 30]),
+])
+async def test_retry_timer_recovers_after_sqlite_read_error(stack, monkeypatch, cancelled, delays):
+    client, tasks, worker, _ = stack
+    created = await tasks.create_task(CreateTaskRequest(**request(1)))
+    claimed, _ = await worker._get_executable_task()
+    worker._running = True
+    get_task = tasks.db.get_task
+    errors = iter(delays)
+
+    async def locked_read(task_id):
+        assert task_id == created.task_id
+        if next(errors, None) is not None:
+            raise sqlite3.OperationalError("database is locked")
+        return await get_task(task_id)
+
+    scheduler = Mock(side_effect=lambda *args: Mock(spec=asyncio.TimerHandle))
+    loop = asyncio.get_running_loop()
+    records = []
+    sink = logger.add(lambda message: records.append(message.record["extra"]), level="WARNING")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "call_later", scheduler)
+            await worker._handle_download_error(claimed, DownloaderError("test", error_code=ErrorCode.DOWNLOAD_FAILED))
+            scheduler.assert_called_once()
+            patch.setattr(tasks.db, "get_task", locked_read)
+            for attempts, delay in enumerate(delays, 2):
+                retry = scheduler.call_args.args[1]()
+                assert retry in worker._retry_tasks
+                await retry
+                assert scheduler.call_count == attempts
+                assert scheduler.call_args.args[0] == delay
+                assert tasks.task_queue.empty()
+                assert len(worker._retry_timers) == 1
+            # The saved callback is the one produced by the failing attempt.
+            _, expire = scheduler.call_args.args
+    finally:
+        logger.remove(sink)
+    assert [record for record in records if record.get("task_id") == created.task_id] == [
+        {"task_id": created.task_id, "error_type": "OperationalError", "delay_seconds": delay}
+        for delay in delays
+    ]
+    assert (await get_task(created.task_id)).status == TaskStatus.PENDING
+    if cancelled:
+        assert (await client.delete(f"/api/v1/tasks/{created.task_id}")).status_code == 200
+
+    await expire()
+    assert scheduler.call_count == 1 + len(delays)
+    assert not worker._retry_tasks and not worker._retry_timers
+    if cancelled:
+        assert tasks.task_queue.empty()
+        assert (await get_task(created.task_id)).status == TaskStatus.CANCELLED
+    else:
+        assert tasks.task_queue.qsize() == 1
+        priority, _, task_id = tasks.task_queue.get_nowait()
+        assert (priority, task_id) == (RETRY_QUEUE_PRIORITY, created.task_id)
+        assert (await get_task(task_id)).status == TaskStatus.PENDING
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+async def test_stop_cancels_retry_timer_or_active_enqueue(stack, monkeypatch, in_flight):
+    _, tasks, worker, _ = stack
+    worker._running = True
+    started = asyncio.Event()
+
+    async def waiting_read(task_id):
+        started.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(tasks.db, "get_task", waiting_read)
+    scheduler = Mock(spec=asyncio.AbstractEventLoop.call_later)
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio.get_running_loop(), "call_later", scheduler)
+        worker._schedule_retry_enqueue("retrying-task", 10)
+    _, expire = scheduler.call_args.args
+    if in_flight:
+        retry = expire()
+        async with asyncio.timeout(5):
+            await started.wait()
+            assert retry in worker._retry_tasks
+            await worker.stop()
+        assert retry.cancelled()
+    else:
+        await worker.stop()
+        scheduler.return_value.cancel.assert_called_once_with()
+        assert expire() is None
+        assert not started.is_set()
+    assert not worker._retry_tasks and not worker._retry_timers
+    assert scheduler.call_count == 1
+
+
+async def test_non_database_retry_enqueue_error_is_logged_and_not_retried(stack, monkeypatch):
+    _, tasks, worker, _ = stack
+    worker._running = True
+    monkeypatch.setattr(tasks.db, "get_task", AsyncMock(side_effect=RuntimeError("broken read")))
+    records = []
+    sink = logger.add(lambda message: records.append(message.record), level="ERROR")
+    try:
+        with monkeypatch.context() as patch:
+            scheduler = Mock()
+            patch.setattr(asyncio.get_running_loop(), "call_later", scheduler)
+            worker._schedule_retry_enqueue("retrying-task", 10)
+            with pytest.raises(RuntimeError, match="broken read"):
+                await scheduler.call_args.args[1]()
+    finally:
+        logger.remove(sink)
+    assert scheduler.call_count == 1
+    assert records[-1]["extra"] == {"task_id": "retrying-task", "error_type": "RuntimeError"}
+    assert records[-1]["exception"].type is RuntimeError
+    assert not worker._retry_tasks and not worker._retry_timers
 
 
 @pytest.mark.parametrize("claim_wins", [False, True])

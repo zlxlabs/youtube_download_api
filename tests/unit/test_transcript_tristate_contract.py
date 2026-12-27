@@ -206,6 +206,7 @@ async def test_subtitle_429_e2e_no_fallback_no_false_cache_no_ban_downgrade(
 @pytest.mark.asyncio
 async def test_rate_limited_retry_does_not_block_on_sleep(test_settings: Settings) -> None:
     worker = _worker(test_settings)
+    worker._running = True
     error = DownloaderError(
         message="Too many requests (HTTP 429)",
         error_code=ErrorCode.RATE_LIMITED,

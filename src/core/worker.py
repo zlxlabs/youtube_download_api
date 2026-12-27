@@ -8,6 +8,7 @@ Only downloads what's needed - reuses existing files when available.
 import asyncio
 import json
 import random
+import sqlite3
 import tempfile
 import traceback
 from datetime import datetime, timezone
@@ -50,6 +51,7 @@ from src.utils.logger import logger
 # 直接把 0 当作 delay_seconds 返回，任务会被立刻重新入队，下一次调度又落入
 # 同样的边界判断，形成没有实际退避的紧循环。
 MIN_DELAY_SECONDS_FLOOR = 60
+RETRY_ENQUEUE_MAX_DELAY = 30.0
 
 
 class DownloadWorker:
@@ -130,6 +132,8 @@ class DownloadWorker:
 
         # 后台回调任务集合：强引用防止 GC 提前回收（任务完成后自动移除）
         self._callback_tasks: set = set()
+        self._retry_timers: set[asyncio.TimerHandle] = set()
+        self._retry_tasks: set[asyncio.Task[None]] = set()
 
     async def start(self) -> None:
         """Start the worker loop."""
@@ -177,6 +181,7 @@ class DownloadWorker:
         This method:
         1. Sets _running = False to stop the main loop
         2. Calls downloader.cancel() to interrupt any active download
+        3. Cancels retry timers and drains in-flight retry enqueues
         """
         self._running = False
         logger.info("Stopping download worker...")
@@ -184,6 +189,15 @@ class DownloadWorker:
         # 触发下载取消，使正在进行的下载尽快结束
         self.downloader_manager.cancel_all()
         logger.info("Download cancellation signal sent")
+
+        for timer in self._retry_timers:
+            timer.cancel()
+        self._retry_timers.clear()
+        retry_tasks = tuple(self._retry_tasks)
+        for task in retry_tasks:
+            task.cancel()
+        if retry_tasks:
+            await asyncio.gather(*retry_tasks, return_exceptions=True)
 
         # 等待未完成的后台回调发送完毕（带上限，避免拖慢关停）
         if self._callback_tasks:
@@ -1039,6 +1053,44 @@ class DownloadWorker:
             for a in error.attempts or [error.as_attempt()]
         ])
 
+    def _schedule_retry_enqueue(self, task_id: str, delay: float, *, db_retry_delay: float = 1.0) -> None:
+        if not self._running:
+            return
+
+        async def enqueue() -> None:
+            try:
+                await self.task_service.requeue_task(task_id, priority=RETRY_QUEUE_PRIORITY)
+            except sqlite3.Error as error:  # aiosqlite.Error is the same class.
+                # Recover the same retry slot; only downloads consume the attempt budget.
+                logger.warning(
+                    "Retry enqueue database error: task_id={task_id} error_type={error_type} "
+                    "delay_seconds={delay_seconds}",
+                    task_id=task_id, error_type=type(error).__name__, delay_seconds=db_retry_delay,
+                )
+                self._schedule_retry_enqueue(
+                    task_id, db_retry_delay, db_retry_delay=min(db_retry_delay * 2, RETRY_ENQUEUE_MAX_DELAY),
+                )
+
+        def on_done(task: asyncio.Task[None]) -> None:
+            self._retry_tasks.discard(task)
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logger.opt(exception=error).error(
+                    "Retry enqueue failed: task_id={task_id} error_type={error_type}",
+                    task_id=task_id, error_type=type(error).__name__,
+                )
+
+        def start() -> asyncio.Task[None] | None:
+            self._retry_timers.discard(timer)
+            if not self._running:
+                return None
+            task = asyncio.create_task(enqueue())
+            self._retry_tasks.add(task)
+            task.add_done_callback(on_done)
+            return task
+
+        timer = asyncio.get_running_loop().call_later(delay, start)
+        self._retry_timers.add(timer)
+
     async def _handle_download_error(
         self, task: Task, error: DownloaderError, *, probe_accounted: bool = False,
     ) -> None:
@@ -1077,10 +1129,7 @@ class DownloadWorker:
                     f"in {retry_delay:.0f}s"
                 )
 
-                asyncio.get_running_loop().call_later(
-                    retry_delay,
-                    lambda: asyncio.create_task(self.task_service.requeue_task(task.id, priority=RETRY_QUEUE_PRIORITY)),
-                )
+                self._schedule_retry_enqueue(task.id, retry_delay)
                 return
 
         if task.include_audio and not task.include_transcript:
