@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Repository quality entry for zlxlabs/gate (gate-v2.yml).
+set -euo pipefail
+
+junit_args=()
+if [ -n "${GATE_ARTIFACT_DIR:-}" ]; then
+  mkdir -p "${GATE_ARTIFACT_DIR}/junit"
+  junit_args=(--junitxml="${GATE_ARTIFACT_DIR}/junit/pytest.xml")
+fi
+
+exec uv run --frozen pytest -q "${junit_args[@]}"
