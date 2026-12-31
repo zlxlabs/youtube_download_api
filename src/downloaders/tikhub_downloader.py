@@ -21,7 +21,8 @@ from src.downloaders.base import BaseDownloader
 from src.downloaders.exceptions import DownloaderError, DownloaderNotAvailable
 from src.downloaders.models import DownloaderResult, DownloaderType, VideoMetadata
 from src.services.subtitle_policy import (
-    SubtitleProvenance, SubtitleTrack, admit_subtitle, is_automatic_track, is_translated_track, language_family,
+    SubtitleProvenance, SubtitleTrack, admit_subtitle, audio_lock_reason, is_automatic_track,
+    is_translated_track, language_family, original_audio_rank,
 )
 from src.services.tikhub_service import (
     CAPTIONS, TikHubError, fetch_caption_content, request_web_v2,
@@ -65,7 +66,7 @@ class TikHubDownloader(BaseDownloader):
 
         # 每个 web_v2 能力独立计费，缓存亦独立；空字幕目录也是已确认的结果。
         cache_ttl_hours = settings.tikhub_cache_ttl_hours
-        self._api_cache: TTLCache[tuple[str, str], dict[str, Any] | str] = TTLCache(
+        self._api_cache: TTLCache[tuple[str, str], dict[str, Any] | str | tuple[str, str | None]] = TTLCache(
             maxsize=100,
             ttl=cache_ttl_hours * 3600,
         )
@@ -135,8 +136,9 @@ class TikHubDownloader(BaseDownloader):
 
             # 3. 下载音频（如果需要）
             audio_path = None
+            audio_decision_reason = None
             if include_audio:
-                audio_url = await self._select_audio_url(video_id)
+                audio_url, audio_decision_reason = await self._select_audio_url(video_id)
                 audio_path = await self._download_audio_chunked(audio_url, output_dir, video_id)
 
             # 4. 下载字幕（如果需要）。探测或转换失败时保持 None（未确认），
@@ -184,6 +186,7 @@ class TikHubDownloader(BaseDownloader):
                 downloader=self.name,
                 video_metadata=video_metadata,
                 audio_path=audio_path,
+                audio_decision_reason=audio_decision_reason,
                 transcript_path=transcript_path,
                 has_transcript=has_transcript,
                 transcript_rejected_by_policy=transcript_rejected_by_policy,
@@ -343,10 +346,10 @@ class TikHubDownloader(BaseDownloader):
         best = max(thumbnails, key=lambda t: t.get("width", 0) * t.get("height", 0))
         return best.get("url")
 
-    async def _select_audio_url(self, video_id: str) -> str:
+    async def _select_audio_url(self, video_id: str) -> tuple[str, str | None]:
         key = (video_id, "audio")
         cached = self._api_cache.get(key)
-        if isinstance(cached, str):
+        if isinstance(cached, tuple):
             return cached
 
         streams = await request_web_v2(
@@ -355,20 +358,31 @@ class TikHubDownloader(BaseDownloader):
         if not isinstance(streams, dict):
             raise TikHubError("get_video_streams_v2: expected an object in data")
         formats = (streams.get("adaptive_formats") or []) + (streams.get("formats") or [])
-        mp4_url = None
+        all_audio_streams = []
+        candidates = []
         for stream in formats:
+            mime = str(stream.get("mime_type") or stream.get("mimeType") or "").split(";", 1)[0].lower()
+            preferred_itag = stream.get("itag") in (140, "140")
+            if mime.startswith("video/") or not (
+                mime.startswith("audio/") or preferred_itag or "audioTrack" in stream or "audio_track" in stream
+            ):
+                continue
+            all_audio_streams.append(stream)
             url = stream.get("url")
             if not isinstance(url, str) or not url.strip():
                 continue
-            if stream.get("itag") in (140, "140"):
-                self._api_cache[key] = url
-                return url
-            if mp4_url is None and "audio/mp4" in (stream.get("mime_type") or ""):
-                mp4_url = url
-        if mp4_url is None:
+            if mime not in ("audio/mp4", "audio/webm") and not (not mime and preferred_itag):
+                continue
+            rank = original_audio_rank(stream)
+            if rank >= 0:
+                candidates.append(((rank, preferred_itag, mime == "audio/mp4"), url, stream))
+        if not candidates:
+            audio_lock_reason(None, all_audio_streams)
             raise TikHubError("No audio URL available")
-        self._api_cache[key] = mp4_url
-        return mp4_url
+        _, url, selected = max(candidates, key=lambda candidate: candidate[0])
+        result = (url, audio_lock_reason(selected, all_audio_streams))
+        self._api_cache[key] = result
+        return result
 
     @staticmethod
     def _subtitle_directory_error(video_data: dict[str, Any]) -> Optional[str]:

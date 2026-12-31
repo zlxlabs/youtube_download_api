@@ -1,14 +1,66 @@
 import inspect
+import json
+from pathlib import Path
 
 import pytest
 
 from src.config import Settings
 
 from src.services.subtitle_policy import (
-    SubtitleTrack, admit_subtitle, choose_subtitle, infer_script_language,
-    language_family, ytdlp_audio_language, ytdlp_subtitle_tracks,
+    SubtitleTrack, admit_subtitle, audio_lock_reason, audio_track_identity, choose_subtitle,
+    infer_script_language, language_family, original_audio_rank, ytdlp_audio_decision,
+    ytdlp_audio_language, ytdlp_subtitle_tracks,
 )
 from src.utils.logger import logger
+
+
+@pytest.mark.parametrize("stream, expected", [
+    ({"url": "https://example.test/?ACONT=ORIGINAL&LANG=zh"}, 2),
+    ({"url": "https://example.test/?XTAGS=ACONT%3DOriginal%3ALANG%3Dzh-Hans"}, 2),
+    ({"url": "https://example.test/?acont=original&xtags=acont=dubbed-auto"}, -1),
+    ({"audioTrack": [], "audio_track": {"audioIsDefault": True}}, 2),
+    ({"audioTrack": {"id": "zh.4"}}, 2),
+    ({"original": True, "audioTrackType": "DUBBED"}, -1),
+    ({"audio_track": {"isOriginal": True, "isDubbed": True}}, -1),
+    ({"language_preference": 10, "format_note": "English Dubbed"}, -1),
+    ({"audioTrack": "not a mapping", "language_preference": 0}, 1),
+    ({"audioTrack": "not a mapping"}, 0),
+])
+def test_original_audio_evidence(stream, expected):
+    assert original_audio_rank(stream) == expected
+
+
+def test_audio_identity_ignores_encoding_and_normalizes_language():
+    assert audio_track_identity({"audioTrack": {"id": "ZH.4", "displayName": "Chinese"}}) == "zh.4"
+    assert audio_track_identity({"audio_track": {"displayName": "CHINESE"}}) == "chinese"
+    tagged = {"url": "https://example.test/?xtags=lang=CMN:acont=original:drc=1"}
+    top_level = {"url": "https://example.test/?LANG=zh-Hans&ACONT=Original&itag=140"}
+    assert audio_track_identity(tagged) == audio_track_identity(top_level) == ("zh", "original")
+    assert audio_track_identity({"audio_track": {"languageCode": "en-US"}}) == ("en", None)
+
+
+def test_multiple_bitrates_and_drc_are_one_unlabeled_audio_track():
+    formats = json.loads((Path(__file__).parent / "fixtures/youtube_single_track_audio_formats.json").read_text())
+    assert len(formats) == 5
+    assert {audio_track_identity(stream) for stream in formats} == {"unlabeled"}
+    assert audio_lock_reason(formats[1], formats) == "single_audio_stream"
+    assert ytdlp_audio_decision({"formats": formats}, audio_quality=128) == "single_audio_stream"
+
+
+@pytest.mark.parametrize("other", [
+    {"audioTrack": {"id": "zh.4"}, "signatureCipher": "no-url"},
+    {"audio_track": {"id": "en.other"}},
+    {"language": "ja"},
+    {"audioTrack": {"id": "en.secondary", "isDubbed": True}},
+])
+def test_unmarked_selection_with_other_audio_is_unverified(monkeypatch, other):
+    selected = {"audioTrack": {"id": "en.secondary"}}
+    log = []
+    monkeypatch.setattr(logger, "info", log.append)
+    assert audio_lock_reason(selected, [selected, other]) is None
+    assert audio_lock_reason(selected, []) is None
+    assert all("AUDIO-LOCK-UNVERIFIED" in message for message in log)
+    assert len(log) == 2
 
 
 @pytest.mark.parametrize(("audio", "title", "manual", "auto", "expected"), [

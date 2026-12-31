@@ -1,7 +1,9 @@
 """临时 Cookie 必须活到最后一个主流程消费者结束。"""
 
 import asyncio
+import json
 import threading
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,6 +11,8 @@ import pytest
 import yt_dlp
 
 from src.config import Settings
+from src.core.worker import DownloadWorker
+from src.db.models import Task, TaskStatus
 from src.downloaders.cdp.downloader import CDPDownloader
 from src.downloaders.cdp.models import ExtractedInfo
 from src.services.subtitle_policy import SubtitleTrack
@@ -192,6 +196,59 @@ async def test_cdp_refuses_unclassifiable_catalog_but_not_chat_tracks(
     assert result.has_transcript is False
     assert result.transcript_rejected_by_policy is expected_refused
     download_subtitle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case, expected, format_id", [
+    ("single", "single_audio_stream", "140"),
+    ("original", "original_audio_locked", "251"),
+    ("reextracted", None, "140"),
+])
+async def test_cdp_audio_proof_reaches_worker_cache(
+    downloader, tmp_path, monkeypatch, test_db, file_service, case, expected, format_id,
+):
+    cdp, _ = downloader
+    cdp.settings.cdp_quick_mode = True
+    cdp.settings.cdp_use_curl_cffi = case != "reextracted"
+    cdp.settings.cdp_enable_multipart = False
+    cdp.settings.cdp_transcode_to_m4a = False
+    rows = json.loads((Path(__file__).parents[2] / "fixtures/youtube_single_track_audio_formats.json").read_text())
+    original = rows[-1] | {"url": rows[-1]["url"] + "&xtags=acont%3Doriginal%3Alang%3Dzh"}
+    dub = rows[1] | {"url": rows[1]["url"] + "&acont=dubbed-auto&lang=en", "language_preference": 10}
+    fetched = []
+
+    class OfflineYoutubeDL(yt_dlp.YoutubeDL):
+        def extract_info(self, url, download=True):
+            formats = [dub, original] if case != "single" else rows
+            if download:
+                formats = [rows[1] | {"language": "es"}, rows[-1] | {"language": "fr"}]
+            return self.process_video_result({"id": "video000001", "title": "Fixture", "formats": deepcopy(formats)},
+                                             download=download)
+
+        def process_info(self, info):
+            fetched.append(info["format_id"])
+            Path(self.prepare_filename(info)).write_bytes(info["url"].encode())
+
+    async def download_url(*, url, target_path, **kwargs):
+        assert url == (original if case == "original" else rows[1])["url"]
+        fetched.append(str(original["format_id"] if case == "original" else rows[1]["format_id"]))
+        target_path.write_bytes(url.encode())
+        return True
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", OfflineYoutubeDL)
+    monkeypatch.setattr(cdp._audio_downloader, "_download_with_curl_cffi", download_url)
+    manager = MagicMock(download_with_fallback=AsyncMock(wraps=cdp.download_resources))
+    worker = DownloadWorker(test_db, cdp.settings, MagicMock(), file_service, MagicMock(),
+                            MagicMock(), downloader_manager=manager)
+    tasks = [Task(id=str(i), video_id="video000001", video_url="https://example.test/video", status=TaskStatus.PENDING,
+                  include_audio=True, include_transcript=False) for i in range(2)]
+    first, second = [await worker._execute_task(task) for task in tasks]
+    active = await test_db.get_file(second["audio_file_id"])
+    assert active.decision_reason == expected
+    assert second["reused_audio"] is (expected is not None)
+    assert (first["audio_file_id"] == active.id) is (expected is not None)
+    assert fetched == [format_id] * (1 if expected else 2)
+    assert (file_service.data_dir / active.filepath).read_bytes() == (original if case == "original" else rows[1])["url"].encode()
 
 
 @pytest.mark.asyncio

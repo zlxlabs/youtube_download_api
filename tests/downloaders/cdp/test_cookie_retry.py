@@ -275,7 +275,7 @@ async def test_multipart_403_cookie_retry_succeeds(audio_downloader, audio_info,
         )
 
     assert result is not None
-    assert result.exists()
+    assert result[0].exists()
     assert len(call_headers) == 2
     # 第一次请求不带 Cookie
     assert "Cookie" not in call_headers[0]
@@ -607,7 +607,7 @@ async def test_single_thread_403_cookie_retry_still_403_falls_back_to_cdn(settin
     async def mock_ytdlp(video_url, cookie_file, output_dir, expected_filename):
         ytdlp_called["called"] = True
         fake_file.write_bytes(b"ytdlp audio")
-        return fake_file
+        return fake_file, None
 
     with (
         patch.object(downloader, "_download_with_curl_cffi", mock_single),
@@ -623,7 +623,7 @@ async def test_single_thread_403_cookie_retry_still_403_falls_back_to_cdn(settin
             cookies=MATCHING_COOKIES,
         )
 
-    assert result == fake_file
+    assert result == (fake_file, None)
     assert ytdlp_called["called"] is True
     # TARGET_URL 没有 mn 参数（无备用节点），因此 CDN 切换阶段不会再调用 _download_with_curl_cffi
     assert len(single_thread_calls) == 2

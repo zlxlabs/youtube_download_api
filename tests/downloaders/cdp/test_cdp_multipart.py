@@ -254,8 +254,9 @@ async def test_audio_download_checks_full_object_length(tmp_path, monkeypatch, l
         "https://example.test/video", "test", tmp_path / "unused.cookies.txt", "task",
         include_transcript=False,
     )
-    target = await downloader.download_audio(extracted.audio_info, "test", "task", tmp_path, {})
+    target, reason = await downloader.download_audio(extracted.audio_info, "test", "task", tmp_path, {})
 
+    assert reason is None
     assert target.read_bytes() == source
     assert extracted.audio_info.filesize == filesize
     assert list(tmp_path.iterdir()) == [target]

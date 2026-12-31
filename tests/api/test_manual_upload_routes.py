@@ -95,15 +95,20 @@ async def test_duration_zero_survives_multipart_and_late_automatic_refresh(stack
 
 
 @pytest.mark.asyncio
-async def test_file_registration_error_rolls_back_manual_metadata(stack, monkeypatch):
+async def test_file_registration_error_rolls_back_manual_metadata(stack, monkeypatch, tmp_path):
     client, service, _, _ = stack
     db = service.db
     await db.get_or_create_video_resource(VIDEO_ID)
     await db.update_video_resource(VIDEO_ID, VideoInfo(duration=123))
+    source = tmp_path / "legacy.m4a"
+    source.write_bytes(b"legacy")
+    legacy = await service.file_service.create_file_record(VIDEO_ID, FileType.AUDIO, source, quality="128")
     create_file = db.create_file
 
-    async def fail_after_insert(record):
-        await create_file(record)
+    async def fail_after_insert(record, **kwargs):
+        await create_file(record, **kwargs)
+        assert (await db.get_file(legacy.id)).is_superseded
+        assert (await db.get_file_by_video(VIDEO_ID, FileType.AUDIO)).id == record.id
         raise RuntimeError("file registration failed")
 
     monkeypatch.setattr(db, "create_file", fail_after_insert)
@@ -113,5 +118,7 @@ async def test_file_registration_error_rolls_back_manual_metadata(stack, monkeyp
     )
     assert response.status_code == 500
     assert (await db.get_video_resource(VIDEO_ID)).video_info.duration == 123
-    assert await db.get_files_by_video(VIDEO_ID) == []
-    assert list(service.settings.audio_dir.iterdir()) == []
+    active = await db.get_file_by_video(VIDEO_ID, FileType.AUDIO)
+    assert active.id == legacy.id and not active.is_superseded
+    assert [row.id for row in await db.get_files_by_video(VIDEO_ID)] == [legacy.id]
+    assert list(service.settings.audio_dir.iterdir()) == [service.settings.data_dir / legacy.filepath]

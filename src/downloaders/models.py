@@ -80,6 +80,7 @@ class DownloaderResult:
     # caller must keep has_native_transcript unknown instead of persisting False.
     transcript_rejected_by_policy: bool = False
     subtitle_provenance: SubtitleProvenance | None = None
+    audio_decision_reason: str | None = None
 
     # 部分成功支持
     partial_success: bool = False  # 是否是部分成功（请求多项但只成功部分）

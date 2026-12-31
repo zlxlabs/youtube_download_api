@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 from src.config import Settings
 from src.db.database import Database
 from src.db.models import FileRecord, FileType
-from src.services.subtitle_policy import SubtitleProvenance
+from src.services.subtitle_policy import AUDIO_REUSE_REASONS, SubtitleProvenance
 from src.utils.helpers import get_expiry_time, sanitize_filename
 from src.utils.logger import logger
 
@@ -67,6 +67,8 @@ class FileService:
         upload_source: Optional[str] = None,
         original_format: Optional[str] = None,
         subtitle_provenance: SubtitleProvenance | None = None,
+        *,
+        audio_decision_reason: str | None = None,
     ) -> FileRecord:
         """
         Create a file record and move file to storage.
@@ -151,7 +153,8 @@ class FileService:
             language=subtitle_provenance.language if subtitle_provenance else language,
             is_auto=subtitle_provenance.is_auto if subtitle_provenance else None,
             audio_language=subtitle_provenance.audio_language if subtitle_provenance else None,
-            decision_reason=subtitle_provenance.decision_reason if subtitle_provenance else None,
+            decision_reason=(audio_decision_reason if file_type == FileType.AUDIO else
+                             subtitle_provenance.decision_reason if subtitle_provenance else None),
             upload_source=upload_source or "auto",
             original_format=original_format,
             created_at=now,
@@ -163,6 +166,7 @@ class FileService:
         try:
             await self.db.create_file(
                 file_record, manual_only=self.settings.subtitle_policy == "manual_only",
+                replace_unverified_audio=file_type == FileType.AUDIO,
             )
         except sqlite3.IntegrityError as e:
             target_path.unlink(missing_ok=True)
@@ -196,13 +200,17 @@ class FileService:
         video_title: Optional[str] = None,
         upload_source: Optional[str] = None,
         original_format: Optional[str] = None,
+        *,
+        audio_decision_reason: str | None = None,
     ) -> tuple[FileRecord, bool]:
         try:
             return await self.create_file_record(
                 video_id, file_type, source_path, quality, language, video_title,
-                upload_source, original_format,
+                upload_source, original_format, audio_decision_reason=audio_decision_reason,
             ), False
         except AssetAlreadyExistsError as error:
+            if not self.is_reusable_file(error.existing):
+                raise
             return error.existing, True
 
     async def get_file(self, file_id: str) -> Optional[tuple[FileRecord, Path]]:
@@ -289,7 +297,7 @@ class FileService:
         if record.upload_source == "manual":
             return True
         if record.file_type == FileType.AUDIO:
-            return True
+            return record.decision_reason in AUDIO_REUSE_REASONS
         return record.decision_reason is not None and (
             self.settings.subtitle_policy != "manual_only" or record.is_auto is False
         )

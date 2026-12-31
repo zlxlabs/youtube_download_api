@@ -28,7 +28,7 @@ from src.db.models import (
     VideoInfo,
     VideoResource,
 )
-from src.services.subtitle_policy import language_family
+from src.services.subtitle_policy import AUDIO_REUSE_REASONS, language_family
 from src.utils.logger import logger
 
 
@@ -920,9 +920,18 @@ class Database:
         await self.execute("DROP TABLE files")
         await self.execute("ALTER TABLE files__next RENAME TO files")
 
-    async def create_file(self, file: FileRecord, *, manual_only: bool = False) -> None:
+    async def create_file(
+        self, file: FileRecord, *, manual_only: bool = False, replace_unverified_audio: bool = False,
+    ) -> None:
         """Publish a new artifact without rewriting historical quality, id, or path."""
         async with self.transaction():
+            if replace_unverified_audio and file.file_type == FileType.AUDIO and not file.is_superseded:
+                await self.execute(
+                    "UPDATE files SET is_superseded = 1 WHERE video_id = ? AND file_type = 'audio' "
+                    "AND is_superseded = 0 AND upload_source IS NOT 'manual' "
+                    "AND (decision_reason IS NULL OR decision_reason NOT IN (?, ?))",
+                    (file.video_id, *AUDIO_REUSE_REASONS),
+                )
             if file.file_type == FileType.TRANSCRIPT and file.upload_source == "auto" and file.decision_reason:
                 await self.execute(
                     "UPDATE files SET is_superseded = 1 WHERE video_id = ? AND file_type = 'transcript' "

@@ -64,13 +64,14 @@ class FakeTikHubAPI:
     poll_states: list[str] = field(default_factory=list)
     requests: list[tuple[str, dict[str, str]]] = field(default_factory=list)
     audio_requests: list[httpx.Request] = field(default_factory=list)
+    expected_audio_url: str = AUDIO_URL
 
     def params_for(self, endpoint: str) -> list[dict[str, str]]:
         return [params for path, params in self.requests if path == f"{WEB_V2}/{endpoint}"]
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
-        if str(request.url) == AUDIO_URL:
+        if str(request.url) == self.expected_audio_url:
             self.audio_requests.append(request)
             return httpx.Response(200, content=AUDIO_CONTENT)
         assert request.url.host == "api.tikhub.io"
@@ -188,6 +189,64 @@ def _assert_audio_bytes(stack: TikHubStack, files: dict) -> None:
     audio_record = files["audio"]
     assert audio_record is not None
     assert (stack.settings.data_dir / audio_record.filepath).read_bytes() == AUDIO_CONTENT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case, expected", [
+    ("single", "single_audio_stream"),
+    ("original-query", "original_audio_locked"),
+    ("original-xtags", "original_audio_locked"),
+    ("missing-url", None),
+    ("unsupported-mime", None),
+    ("two-unmarked", None),
+])
+async def test_tikhub_audio_proof_controls_second_worker_request(stack, case, expected):
+    streams = json.loads((Path(__file__).parents[1] / "fixtures/youtube_single_track_audio_formats.json").read_text())
+    selected = streams[1]
+    if case.startswith("original-"):
+        tag = ("ACONT=ORIGINAL&LANG=zh-Hans" if case == "original-query" else
+               "xtags=acont%3Doriginal%3Alang%3Dzh-Hans")
+        selected = {**streams[-1], "url": AUDIO_URL + "&" + tag}
+        streams = [{**streams[1], "url": AUDIO_URL + "&acont=dubbed-auto&lang=en"}, selected]
+    elif case != "single":
+        selected = {**selected, "audioTrack": {"id": "en.secondary"}}
+        if case == "missing-url":
+            other = {"audio_track": {"id": "zh.4"}, "signatureCipher": "opaque"}
+        elif case == "unsupported-mime":
+            other = {"mime_type": "audio/ogg", "url": AUDIO_URL + "&other=1", "language": "zh"}
+        else:
+            other = {**streams[-1], "audioTrack": {"id": "en.alternate"}}
+        streams = [selected, other]
+    stack.fake.expected_audio_url = selected["url"]
+    stack.fake.streams["adaptive_formats"] = streams
+    stack.fake.streams["formats"][0]["audioTrack"] = {"id": "video-only"}
+    worker = _make_worker(stack)
+    first = await _run_task(stack, worker, True, False, "first")
+    second = await _run_task(stack, worker, True, False, "second")
+    assert first.status == second.status == TaskStatus.COMPLETED
+    old = await stack.db.get_file(first.audio_file_id)
+    active = await stack.db.get_file_by_video(TEST_VIDEO_ID, FileType.AUDIO)
+    assert (active.id, active.decision_reason) == (second.audio_file_id, expected)
+    assert old.decision_reason == expected
+    assert second.reused_audio is (expected is not None)
+    assert old.is_superseded is (expected is None)
+    assert (first.audio_file_id == second.audio_file_id) is (expected is not None)
+    assert [str(request.url) for request in stack.fake.audio_requests] == [selected["url"]] * (1 if expected else 2)
+    _assert_audio_bytes(stack, {"audio": old})
+    _assert_audio_bytes(stack, {"audio": active})
+
+
+@pytest.mark.asyncio
+async def test_tikhub_missing_original_url_does_not_download_dub(stack):
+    stack.fake.streams["adaptive_formats"] = [
+        {"itag": 140, "audioTrack": {"id": "zh.4"}},
+        {"itag": 140, "url": AUDIO_URL + "&xtags=acont=dubbed-auto:lang=en"},
+    ]
+    with pytest.raises(DownloaderError, match="No audio URL available"):
+        await stack.manager.downloaders[0].download_resources(
+            TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp, include_transcript=False,
+        )
+    assert stack.fake.audio_requests == []
 
 
 @pytest.fixture

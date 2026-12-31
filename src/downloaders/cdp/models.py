@@ -21,6 +21,7 @@ class AudioInfo:
     title: str  # 视频标题
     filesize: Optional[int]  # 预估大小（字节）
     ext: str  # 扩展名（m4a/webm）
+    audio_decision_reason: str | None = None
 
 
 @dataclass

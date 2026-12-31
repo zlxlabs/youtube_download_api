@@ -110,7 +110,7 @@ class ManualUploadService:
             file_type=FileType.AUDIO,
         )
 
-        if existing_audio:
+        if existing_audio is not None and self.file_service.is_reusable_file(existing_audio):
             logger.warning(f"[ManualUpload] Audio already exists for {video_id}")
             raise AudioAlreadyExistsError(video_id, existing_audio.upload_source)
 
@@ -295,7 +295,7 @@ class ManualUploadService:
             "transcript_source": transcript_file.upload_source if transcript_file else None,
             "audio_created_at": audio_file.created_at if audio_file else None,
             "transcript_created_at": transcript_file.created_at if transcript_file else None,
-            "can_upload_audio": audio_file is None,
+            "can_upload_audio": audio_file is None or not self.file_service.is_reusable_file(audio_file),
             "video_info": video_info_dict,
         }
 

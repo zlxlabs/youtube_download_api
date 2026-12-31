@@ -191,7 +191,8 @@ async def test_audio_unique_conflict_cleans_moved_file_and_reuses_winner(file_se
 
     from src.db.models import FileType
 
-    existing = MagicMock(id="winner", video_id="vid")
+    existing = MagicMock(id="winner", video_id="vid", file_type=FileType.AUDIO,
+                         upload_source="auto", decision_reason="single_audio_stream", is_superseded=False)
     file_service.db.get_file_by_video = AsyncMock(return_value=existing)
     file_service.db.create_file = AsyncMock(side_effect=sqlite3.IntegrityError("unique"))
     file_service.settings.file_retention_days = 30

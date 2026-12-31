@@ -193,6 +193,122 @@ def ytdlp_audio_language(info: dict[str, Any]) -> str | None:
             evidence.append(((original, preference if isinstance(preference, (int, float)) else -1), language))
     best_rank = max((rank for rank, _ in evidence), default=None)
     strongest = [language for rank, language in evidence if rank == best_rank]
-    if len({language_family(language) for language in strongest}) == 1:
-        return strongest[0]
     return None
+
+
+AUDIO_REUSE_REASONS = ("original_audio_locked", "single_audio_stream")
+
+
+def _audio_track(stream: dict[str, Any]) -> dict[str, Any]:
+    for key in ("audioTrack", "audio_track"):
+        track = stream.get(key)
+        if isinstance(track, dict) and track:
+            return track
+    return {}
+
+
+def _audio_tags(stream: dict[str, Any]) -> dict[str, list[str]]:
+    tags: dict[str, list[str]] = {}
+    url = stream.get("url")
+    if isinstance(url, str):
+        for key, values in _query(url).items():
+            key = key.lower()
+            if key == "xtags":
+                for value in values:
+                    for entry in value.split(":"):
+                        name, sep, tag = entry.partition("=")
+                        if sep:
+                            tags.setdefault(name.lower(), []).append(tag.lower())
+            else:
+                tags.setdefault(key, []).extend(value.lower() for value in values)
+    return tags
+
+
+def _audio_preference(stream: dict[str, Any]) -> float:
+    preference = stream.get("language_preference")
+    return preference if isinstance(preference, (int, float)) else -1
+
+
+def original_audio_rank(stream: dict[str, Any]) -> int:
+    """Reject dubs even when the source also claims the stream is original/default."""
+    track = _audio_track(stream)
+    contents = _audio_tags(stream).get("acont", [])
+    track_id = str(track.get("id") or "").lower()
+    markers = (stream.get("format_note"), track.get("displayName"), track.get("display_name"),
+               stream.get("audioTrackType"), track.get("audioTrackType"), track_id)
+    if any("dubbed" in str(marker).lower() for marker in (*contents, *markers)) or any(
+        data.get(key) is True for data in (stream, track) for key in ("isDubbed", "is_dubbed")
+    ):
+        return -1
+    if "original" in contents or track_id.endswith(".4") or "original" in track_id or any(
+        data.get(key) is True for data in (stream, track)
+        for key in ("original", "isOriginal", "audioIsDefault")
+    ):
+        return 2
+    return int(_audio_preference(stream) >= 0)
+
+
+def audio_track_identity(stream: dict[str, Any]) -> str | tuple[str | None, str | None]:
+    track = _audio_track(stream)
+    label = track.get("id") or track.get("displayName") or track.get("display_name")
+    if isinstance(label, str) and label.strip():
+        return label.strip().lower()
+    tags = _audio_tags(stream)
+    languages = (stream.get("language"), track.get("language"), track.get("languageCode"),
+                 track.get("language_code"), track.get("lang"), *tags.get("lang", ()))
+    family = next((family for lang in languages if (family := language_family(lang))), None)
+    content = next((tag for tag in tags.get("acont", ()) if tag), None)
+    return (family, content) if family or content else "unlabeled"
+
+
+def audio_lock_reason(
+    selected: dict[str, Any] | None, all_audio_streams: Iterable[dict[str, Any]],
+) -> str | None:
+    if selected is not None:
+        rank = original_audio_rank(selected)
+        if rank > 0:
+            return AUDIO_REUSE_REASONS[0]
+        if rank == 0:
+            rows = list(all_audio_streams)
+            if all(original_audio_rank(row) >= 0 for row in rows) and len({
+                audio_track_identity(row) for row in rows
+            }) == 1:
+                return AUDIO_REUSE_REASONS[1]
+    logger.info("AUDIO-LOCK-UNVERIFIED: no original-audio proof for selected stream")
+    return None
+
+
+def _ytdlp_audio_streams(info: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    return (fmt for fmt in info.get("formats") or [] if isinstance(fmt, dict)
+            and fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "none"))
+
+
+def select_ytdlp_audio(
+    context: dict[str, Any], *, audio_quality: int | None = None,
+) -> Iterable[dict[str, Any]]:
+    best = None
+    best_key = None
+    for fmt in _ytdlp_audio_streams(context):
+        rank = original_audio_rank(fmt)
+        if rank < 0 or not fmt.get("url"):
+            continue
+        direct = not str(fmt.get("protocol", "")).startswith(("http_dash_segments", "m3u8"))
+        abr = fmt.get("abr")
+        numeric = isinstance(abr, (float, int))
+        budget = numeric and (audio_quality is None or abr <= audio_quality)
+        closeness = (abr if budget else -abr) if numeric else float("-inf")
+        key = (rank, direct, _audio_preference(fmt), budget, closeness, fmt.get("ext") == "m4a")
+        if best_key is None or key >= best_key:
+            best, best_key = fmt, key
+    if best is not None:
+        yield best
+    else:
+        audio_lock_reason(None, ())
+
+
+def ytdlp_audio_decision(
+    info: dict[str, Any], *, selected: dict[str, Any] | None = None, audio_quality: int | None = None,
+) -> str | None:
+    if selected is None:
+        selected = next(iter(select_ytdlp_audio(info, audio_quality=audio_quality)), None)
+    return audio_lock_reason(selected, _ytdlp_audio_streams(info))

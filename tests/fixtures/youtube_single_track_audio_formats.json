@@ -1,0 +1,7 @@
+[
+  {"itag": 139, "format_id": "139", "mime_type": "audio/mp4", "ext": "m4a", "abr": 48, "acodec": "mp4a.40.5", "vcodec": "none", "url": "https://rr3---sn-test.googlevideo.com/videoplayback?id=test&ip=203.0.113.9&itag=139"},
+  {"itag": 140, "format_id": "140", "mime_type": "audio/mp4", "ext": "m4a", "abr": 128, "acodec": "mp4a.40.2", "vcodec": "none", "url": "https://rr3---sn-test.googlevideo.com/videoplayback?id=test&ip=203.0.113.9"},
+  {"itag": 140, "format_id": "140-drc", "mime_type": "audio/mp4", "ext": "m4a", "abr": 126, "acodec": "mp4a.40.2", "vcodec": "none", "url": "https://rr3---sn-test.googlevideo.com/videoplayback?id=test&ip=203.0.113.9&itag=140&xtags=drc%3D1"},
+  {"itag": 249, "format_id": "249", "mime_type": "audio/webm", "ext": "webm", "abr": 52, "acodec": "opus", "vcodec": "none", "url": "https://rr3---sn-test.googlevideo.com/videoplayback?id=test&ip=203.0.113.9&itag=249"},
+  {"itag": 251, "format_id": "251", "mime_type": "audio/webm", "ext": "webm", "abr": 132, "acodec": "opus", "vcodec": "none", "url": "https://rr3---sn-test.googlevideo.com/videoplayback?id=test&ip=203.0.113.9&itag=251"}
+]

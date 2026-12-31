@@ -11,6 +11,7 @@ import asyncio
 import re
 import threading
 from dataclasses import dataclass
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -22,8 +23,8 @@ from src.config import Settings
 from src.core.ytdlp_error_map import map_ytdlp_error
 from src.db.models import ErrorCode, VideoInfo
 from src.services.subtitle_policy import (
-    SubtitleProvenance, admit_subtitle,
-    ytdlp_audio_language, ytdlp_subtitle_tracks,
+    SubtitleProvenance, admit_subtitle, select_ytdlp_audio,
+    ytdlp_audio_decision, ytdlp_audio_language, ytdlp_subtitle_tracks,
 )
 from src.services.tikhub_service import TikHubService
 from src.utils.logger import logger
@@ -140,6 +141,7 @@ class DownloadResult:
     has_transcript: Optional[bool] = None  # None: 探测或获取未成功
     transcript_rejected_by_policy: bool = False
     subtitle_provenance: SubtitleProvenance | None = None
+    audio_decision_reason: str | None = None
 
 
 @dataclass
@@ -161,6 +163,7 @@ class _AudioDownloadResult:
     audio_path: Path
     video_id: str
     raw_info: dict[str, Any]  # Raw yt-dlp info for subtitle URL extraction
+    audio_decision_reason: str | None = None
 
 
 @dataclass
@@ -457,6 +460,7 @@ class YouTubeDownloader:
             return DownloadResult(
                 video_info=audio_result.video_info,
                 audio_path=audio_result.audio_path,
+                audio_decision_reason=audio_result.audio_decision_reason,
                 transcript_path=transcript_path,
                 has_transcript=has_transcript,
                 transcript_rejected_by_policy=rejected_by_policy,
@@ -655,6 +659,7 @@ class YouTubeDownloader:
         """
         opts = {
             **self._build_base_opts(),
+            "format": partial(select_ytdlp_audio, audio_quality=self.settings.audio_quality),
             "outtmpl": {
                 "default": str(output_dir / "%(id)s.%(ext)s"),
             },
@@ -750,7 +755,8 @@ class YouTubeDownloader:
 
             # 第二步：下载音频（复用 info，不再请求页面）
             logger.debug("Downloading audio (reusing info)...")
-            ydl.process_video_result(info, download=True)
+            downloaded = ydl.process_video_result(info, download=True)
+            audio_decision_reason = ytdlp_audio_decision(downloaded, selected=downloaded)
 
         # 查找下载的音频文件
         audio_path = self._find_audio_file(output_dir, video_id)
@@ -768,6 +774,7 @@ class YouTubeDownloader:
             audio_path=audio_path,
             video_id=video_id,
             raw_info=info,
+            audio_decision_reason=audio_decision_reason,
         )
 
     def _detect_player_client(self, formats: list[dict[str, Any]]) -> str:
