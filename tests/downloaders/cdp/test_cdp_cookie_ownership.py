@@ -6,10 +6,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import yt_dlp
 
 from src.config import Settings
 from src.downloaders.cdp.downloader import CDPDownloader
-from src.downloaders.cdp.models import ExtractedInfo, SubtitleInfo
+from src.downloaders.cdp.models import ExtractedInfo
+from src.services.subtitle_policy import SubtitleTrack
 
 
 @pytest.fixture
@@ -39,7 +41,7 @@ def downloader(monkeypatch, tmp_path):
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
 async def test_cookie_outlives_background_and_is_cleaned_after_subtitle(downloader, tmp_path, monkeypatch, outcome):
     cdp, page = downloader
-    subtitle = SubtitleInfo("en", "https://example.test/subtitle", "vtt")
+    subtitle = SubtitleTrack("en", "https://example.test/subtitle", "vtt")
     reached_subtitle = asyncio.Event()
     cookie_paths = []
 
@@ -48,7 +50,7 @@ async def test_cookie_outlives_background_and_is_cleaned_after_subtitle(download
         page.is_closed.return_value = True
         (background,) = cdp._background_tasks
         await background
-        return ExtractedInfo(None, [subtitle])
+        return ExtractedInfo(None, [subtitle], audio_language="en")
 
     async def fetch(**kwargs):
         cookie_file = kwargs["cookie_file"]
@@ -105,6 +107,52 @@ async def test_concurrent_downloads_of_same_video_own_distinct_cookies(downloade
     ) for _ in range(2)))
     assert len(set(paths)) == 2
     assert all(not path.exists() for path in paths)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_cdp_locks_original_audio_and_never_fetches_retranslated_captions(downloader, tmp_path, monkeypatch, manual):
+    cdp, _ = downloader
+    cdp.settings.cdp_quick_mode = True
+    original = "https://example.test/original?acont=original"
+    caption = "https://example.test/captions?lang=zh-Hans"
+    common = {"vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a"}
+    info = {
+        "id": "video", "title": "普通话访谈", "language": "en",
+        "formats": [
+            {**common, "format_id": "dub", "language": "en", "abr": 256,
+             "url": "https://example.test/dub?acont=dubbed-auto"},
+            {**common, "format_id": "original", "language": "cmn", "abr": 96, "url": original},
+        ],
+        "automatic_captions": {
+            "en-orig": [{"url": "https://example.test/captions?lang=en"}],
+            "zh-Hans": [{"url": "https://example.test/captions?lang=en&tlang=zh-Hans"}],
+        },
+        "subtitles": {"zh-Hans": [{"url": caption}]} if manual else {},
+    }
+
+    def extract(_url, opts):
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.process_ie_result(info, download=False)
+
+    audio_path = tmp_path / "audio.m4a"
+    audio_path.write_bytes(b"audio")
+    download_audio = AsyncMock(return_value=audio_path)
+    download_subtitle = AsyncMock(return_value=tmp_path / "captions.vtt")
+    monkeypatch.setattr(cdp._audio_downloader, "_ytdlp_extract_info", extract)
+    monkeypatch.setattr(cdp._audio_downloader, "download_audio", download_audio)
+    monkeypatch.setattr(cdp._audio_downloader, "download_subtitle", download_subtitle)
+    result = await cdp.download_resources("https://example.test/video", "video", tmp_path)
+    assert download_audio.await_args.kwargs["audio_info"].url == original
+    assert result.video_metadata.audio_language == "cmn"
+    assert result.has_transcript is manual
+    if manual:
+        assert download_subtitle.await_args.kwargs["subtitle"].url == caption
+        assert result.subtitle_provenance.language == "zh-Hans"
+        assert result.subtitle_provenance.is_auto is False
+    else:
+        download_subtitle.assert_not_awaited()
+        assert result.subtitle_provenance is None
 
 
 @pytest.mark.asyncio

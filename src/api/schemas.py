@@ -78,6 +78,7 @@ class VideoInfoResponse(BaseModel):
     upload_date: Optional[str] = None
     view_count: Optional[int] = None
     thumbnail: Optional[str] = None
+    audio_language: Optional[str] = None
 
 
 class FileInfoResponse(BaseModel):
@@ -90,6 +91,9 @@ class FileInfoResponse(BaseModel):
     language: Optional[str] = Field(
         None, description="Language code (for transcript files)"
     )
+    is_auto: Optional[bool] = None
+    audio_language: Optional[str] = None
+    decision_reason: Optional[str] = None
 
 
 class FilesResponse(BaseModel):

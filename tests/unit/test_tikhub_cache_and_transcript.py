@@ -14,7 +14,7 @@ import pytest_asyncio
 from src.config import Settings
 from src.core.downloader import YouTubeDownloader
 from src.core.worker import DownloadWorker
-from src.db.models import ErrorCode, Task, TaskPriority, TaskStatus
+from src.db.models import ErrorCode, FileType, Task, TaskPriority, TaskStatus
 from src.downloaders.exceptions import AllDownloadersFailed, DownloaderError
 from src.downloaders.manager import DownloaderManager
 from src.downloaders.tikhub_downloader import TikHubDownloader
@@ -68,7 +68,7 @@ class FakeTikHubAPI:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
-        if str(request.url) == AUDIO_URL:
+        if str(request.url) in (AUDIO_URL, AUDIO_URL + "&acont=original"):
             self.audio_requests.append(request)
             return httpx.Response(200, content=AUDIO_CONTENT)
         assert request.url.host == "api.tikhub.io"
@@ -106,7 +106,7 @@ class FakeTikHubAPI:
             payload = self.directory
         else:
             assert path == f"{WEB_V2}/get_video_captions", request.url
-            assert params["language_code"] in ("en", "zh-Hans", "a.en")
+            assert params["language_code"] in ("en", "zh-Hans", "zh-CN", "zh-TW", "a.en")
             assert params == {"video_id": video_id, "language_code": params["language_code"], "format": "srt"}
             if self.subtitle_status != 200:
                 return httpx.Response(self.subtitle_status)
@@ -395,9 +395,25 @@ class TestTranscriptTristateThroughWorker:
         assert result.has_transcript is False
         assert len(stack.fake.probes) == 1
 
-    async def test_subtitle_200_confirms_present_and_writes_file(self, stack):
-        stack.fake.directory["captions"].append({"language_code": "zh-Hans", "language_name": "Chinese"})
-        final = await _run_task(stack, _make_worker(stack), True, True, "t-200")
+    @pytest.mark.parametrize("language", ["zh-Hans", "zh-CN", "zh-TW"])
+    async def test_subtitle_200_confirms_present_and_writes_file(self, stack, language):
+        stack.fake.directory["captions"].extend([{"language_code": "a.en"}, {"language_code": language}])
+        await stack.manager._save_metadata_to_db(TEST_VIDEO_ID, {
+            "title": "An English title", "audio_language": "cmn", "live_broadcast_content": "none",
+        })
+        worker = _make_worker(stack)
+        old_path = stack.tmp / "old.srt"
+        old_path.write_text("old transcript", encoding="utf-8")
+        old = await worker.file_service.create_file_record(TEST_VIDEO_ID, FileType.TRANSCRIPT, old_path,
+                                                           language=language)
+        await stack.db.create_task(Task(id="old-task", video_id=TEST_VIDEO_ID, video_url=TEST_VIDEO_URL,
+                                        status=TaskStatus.COMPLETED, transcript_file_id=old.id))
+        final = await _run_task(stack, worker, True, True, "t-200")
+        assert final.transcript_file_id == old.id
+        assert not final.reused_transcript
+        historical = await stack.db.get_task("old-task")
+        assert historical.transcript_file_id == old.id
+        assert (stack.settings.data_dir / old.filepath).read_text(encoding="utf-8") == "old transcript"
         assert final.status == TaskStatus.COMPLETED
         resource = await stack.db.get_video_resource(TEST_VIDEO_ID)
         assert resource is not None and resource.has_native_transcript is True
@@ -407,7 +423,43 @@ class TestTranscriptTristateThroughWorker:
         assert transcript_path.exists()
         assert transcript_path.read_text(encoding="utf-8") == SRT_CONTENT
         _assert_audio_bytes(stack, files)
-        assert stack.fake.subtitle_requests == [{"video_id": TEST_VIDEO_ID, "language_code": "zh-Hans", "format": "srt"}]
+        assert stack.fake.subtitle_requests == [{"video_id": TEST_VIDEO_ID, "language_code": language, "format": "srt"}]
+        response = (await worker.task_service.get_task(final.id)).model_dump(mode="json")
+        assert response["video_info"]["audio_language"] == "cmn"
+        transcript = response["files"]["transcript"]
+        assert {key: transcript[key] for key in ("language", "is_auto", "audio_language", "decision_reason")} == {
+            "language": language, "is_auto": False, "audio_language": "cmn", "decision_reason": "audio_language_match",
+        }
+        assert response["result"]["has_transcript"] is True
+        assert response["result"]["audio_fallback"] is False
+
+    @pytest.mark.parametrize("original_marker", ["url", "track"])
+    async def test_rejected_subtitle_falls_back_to_original_audio(self, stack, original_marker):
+        await stack.manager._save_metadata_to_db(TEST_VIDEO_ID, {
+            "title": "普通话访谈", "audio_language": "zh-CN", "live_broadcast_content": "none",
+        })
+        stack.fake.directory = {"captions": [
+            {"language_code": "en-orig"},
+            {"language_code": "zh-Hans", "base_url": "https://example.test/?lang=en&tlang=zh-Hans"},
+        ]}
+        original_url = AUDIO_URL + "&acont=original" if original_marker == "url" else AUDIO_URL
+        original = {"itag": 140, "url": original_url}
+        if original_marker == "track":
+            original["audioTrack"] = {"displayName": "Chinese (Original)", "id": "zh-CN.4"}
+        stack.fake.streams = {"adaptive_formats": [
+            {"itag": 140, "url": AUDIO_URL + "&acont=dubbed-auto", "audio_track": {"audioIsDefault": True}},
+            original,
+        ]}
+        worker = _make_worker(stack)
+        final = await _run_task(stack, worker, False, True, "fallback")
+        response = (await worker.task_service.get_task(final.id)).model_dump(mode="json")
+        assert response["result"]["has_transcript"] is False
+        assert response["result"]["audio_fallback"] is True
+        assert response["files"]["transcript"] is None
+        assert response["files"]["audio"] is not None
+        assert stack.fake.subtitle_requests == []
+        assert [str(request.url) for request in stack.fake.audio_requests] == [original_url]
+        _assert_audio_bytes(stack, await _files_for(stack))
 
 
 @pytest.mark.asyncio
@@ -507,11 +559,14 @@ async def test_service_and_ytdlp_fetch_known_language_without_probe(stack, monke
         await TikHubService(stack.settings).fetch_subtitle(TEST_VIDEO_ID, "en", path)
     else:
         downloader = YouTubeDownloader(stack.settings)
-        path = await downloader._fetch_subtitle_via_tikhub({"automatic_captions": {
-            "zh-Hans": [{"url": "https://www.youtube.com/api/timedtext?lang=en&tlang=zh-Hans"}],
-            "en-orig": [{"url": "https://www.youtube.com/api/timedtext?lang=en&kind=asr"}],
-        }}, stack.tmp, TEST_VIDEO_ID)
+        path, provenance = await downloader._fetch_subtitle_via_tikhub({
+            "title": "An English interview", "automatic_captions": {
+                "zh-Hans": [{"url": "https://www.youtube.com/api/timedtext?lang=en&tlang=zh-Hans"}],
+                "en-orig": [{"url": "https://www.youtube.com/api/timedtext?lang=en&kind=asr"}],
+            },
+        }, stack.tmp, TEST_VIDEO_ID)
         assert path.name == f"{TEST_VIDEO_ID}.a.en.srt"
+        assert provenance.language == "en" and provenance.is_auto is True
     assert path.read_text(encoding="utf-8") == SRT_CONTENT
     assert stack.fake.probes == []
     assert stack.fake.subtitle_requests == [{"video_id": TEST_VIDEO_ID, "language_code": language_code, "format": "srt"}]

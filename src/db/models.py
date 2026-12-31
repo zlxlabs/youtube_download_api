@@ -179,6 +179,7 @@ class VideoInfo:
     thumbnail: Optional[str] = None
     # 直播状态: "none" | "upcoming" | "live"
     live_broadcast_content: Optional[str] = None
+    audio_language: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -192,6 +193,7 @@ class VideoInfo:
             "view_count": self.view_count,
             "thumbnail": self.thumbnail,
             "live_broadcast_content": self.live_broadcast_content,
+            "audio_language": self.audio_language,
         }
 
     @classmethod
@@ -209,6 +211,7 @@ class VideoInfo:
             view_count=data.get("view_count"),
             thumbnail=data.get("thumbnail"),
             live_broadcast_content=data.get("live_broadcast_content"),
+            audio_language=data.get("audio_language"),
         )
 
 
@@ -261,6 +264,9 @@ class FileRecord:
     language: Optional[str] = None  # Transcript: en / zh
     upload_source: str = "auto"  # 'auto' (downloaded) or 'manual' (uploaded)
     original_format: Optional[str] = None  # Original format before transcoding
+    is_auto: Optional[bool] = None
+    audio_language: Optional[str] = None
+    decision_reason: Optional[str] = None
 
     # Lifecycle
     created_at: Optional[datetime] = None

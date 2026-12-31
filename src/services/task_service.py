@@ -20,8 +20,6 @@ from uuid import uuid4
 from src.api.schemas import (
     CreateTaskRequest,
     ErrorInfoResponse,
-    FileInfoResponse,
-    FilesResponse,
     RequestModeResponse,
     ResultInfoResponse,
     TaskListResponse,
@@ -77,7 +75,7 @@ async def build_task_result(task: Task, file_service: Optional[FileService]) -> 
     if not has_transcript and task.reused_audio and not task.include_transcript and file_service is not None:
         records = await file_service.db.get_files_by_video(task.video_id)
         has_transcript = any(
-            record.file_type == FileType.TRANSCRIPT
+            file_service.is_reusable_transcript(record)
             and (file_service.data_dir / record.filepath).exists()
             for record in records
         )
@@ -246,7 +244,7 @@ class TaskService:
     ) -> tuple[TaskResponse, bool]:
         """Create or reuse a task while holding the video lock."""
         # Check existing resources for this video
-        existing_files = await self.file_service.get_all_files_for_video(video_id)
+        existing_files = await self.file_service.get_all_files_for_video(video_id, for_reuse=True)
         existing_audio = existing_files.get("audio")
         existing_transcript = existing_files.get("transcript")
 
@@ -580,43 +578,25 @@ class TaskService:
                 upload_date=info.upload_date,
                 view_count=info.view_count,
                 thumbnail=info.thumbnail,
+                audio_language=info.audio_language,
             )
 
-        # Build files response
-        audio_info = None
-        # Include audio if requested OR if it's a fallback for missing transcript
-        if audio_file and (request.include_audio or audio_fallback):
-            # Generate URL with extension for better compatibility
-            # Fallback to extension from filename if format field is empty
-            audio_ext = audio_file.format or Path(audio_file.filename).suffix.lstrip(".") or "m4a"
-            audio_info = FileInfoResponse(
-                url=f"/api/v1/files/{audio_file.id}.{audio_ext}",
-                size=audio_file.size,
-                format=audio_file.format,
-                bitrate=audio_file.quality,
-            )
-
-        transcript_info = None
-        if transcript_file and request.include_transcript:
-            # Generate URL with extension for better compatibility
-            transcript_ext = transcript_file.format or "srt"
-            transcript_info = FileInfoResponse(
-                url=f"/api/v1/files/{transcript_file.id}.{transcript_ext}",
-                size=transcript_file.size,
-                format=transcript_file.format,
-                language=transcript_file.language,
-            )
-
-        if audio_info or transcript_info:
-            response.files = FilesResponse(
-                audio=audio_info,
-                transcript=transcript_info,
-            )
+        if not (request.include_audio or audio_fallback):
+            audio_file = None
+        if not request.include_transcript:
+            transcript_file = None
+        response.files = build_files_response(
+            audio_file,
+            transcript_file,
+            audio_url=lambda file: f"/api/v1/files/{file.id}.{file.format or Path(file.filename).suffix.lstrip('.') or 'm4a'}",
+            transcript_url=lambda file: f"/api/v1/files/{file.id}.{file.format or 'srt'}",
+            default_transcript_format=None,
+        )
 
         # Match the expiry of the first file returned to this request.
-        if audio_info and audio_file:
+        if audio_file:
             response.expires_at = audio_file.expires_at
-        if response.expires_at is None and transcript_info and transcript_file:
+        if response.expires_at is None and transcript_file:
             response.expires_at = transcript_file.expires_at
 
         return response
@@ -891,6 +871,7 @@ class TaskService:
                     upload_date=info.upload_date,
                     view_count=info.view_count,
                     thumbnail=info.thumbnail,
+                    audio_language=info.audio_language,
                 )
 
             response.result = await build_task_result(task, self.file_service)

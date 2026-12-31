@@ -25,17 +25,15 @@ except ImportError:
 from src.config import Settings
 from src.core.downloader import YtDlpLogger
 from src.db.models import ErrorCode
-from src.downloaders.cdp.models import AudioInfo, ExtractedInfo, SubtitleInfo
+from src.downloaders.cdp.models import AudioInfo, ExtractedInfo
 from src.downloaders.cdp.range_chunk import merged_size_matches, write_range_chunk
-from src.downloaders.cdp.subtitle_fetcher import fetch_subtitle, sort_subtitle_tracks
+from src.downloaders.cdp.subtitle_fetcher import fetch_subtitle
 from src.downloaders.exceptions import DownloaderError
+from src.services.subtitle_policy import SubtitleTrack, select_ytdlp_audio, ytdlp_audio_language, ytdlp_subtitle_tracks
 from src.services.transcode_service import TranscodeService, TranscodeError
 from src.utils.helpers import sanitize_filename
 from src.utils.logger import logger
 
-
-# 非字幕类型的"语言"（需要过滤）
-NON_TRANSCRIPT_LANGS = {"live_chat", "live_chat_replay"}
 
 # nsig/n challenge 相关错误消息模式
 # 这些错误表示 yt-dlp 无法处理 YouTube 的 player.js 签名，是全局性问题
@@ -448,9 +446,7 @@ class AudioDownloader:
 
         ydl_opts = {
             "cookiefile": str(cookie_file),
-            # 排除 DASH 格式，优先选择直接可下载的音频文件
-            # 格式优先级：m4a > webm，排除需要清单文件的格式
-            "format": "bestaudio[protocol!^=http_dash_segments][protocol!=m3u8]/bestaudio",
+            "format": select_ytdlp_audio,
             "quiet": True,
             "no_warnings": False,
             "logger": YtDlpLogger(),
@@ -616,7 +612,7 @@ class AudioDownloader:
 
         # 如果需要音频，设置格式选择
         if include_audio:
-            ydl_opts["format"] = "bestaudio[protocol!^=http_dash_segments][protocol!=m3u8]/bestaudio"
+            ydl_opts["format"] = select_ytdlp_audio
         else:
             # 仅字幕模式：忽略格式错误（n challenge 失败不影响字幕获取）
             ydl_opts["ignore_no_formats_error"] = True
@@ -711,132 +707,18 @@ class AudioDownloader:
                         f"[{self.downloader_name}] Audio URL is manifest file, skipping"
                     )
 
-        # 提取字幕信息
-        subtitles: List[SubtitleInfo] = []
-        if include_transcript:
-            # 获取视频原始语言（用于优先选择原始语言字幕）
-            original_language = info.get("language")
-            subtitles = self._extract_subtitle_info(info, original_language)
-            logger.info(
-                f"[{self.downloader_name}] Found {len(subtitles)} subtitle(s) "
-                f"(video_lang={original_language}): "
-                f"{[s.lang for s in subtitles[:5]]}"
-                f"{'...' if len(subtitles) > 5 else ''}"
-            )
-
         return ExtractedInfo(
             audio_info=audio_info,
-            subtitles=subtitles,
+            subtitles=list(ytdlp_subtitle_tracks(info)) if include_transcript else [],
             title=title,
+            description=info.get("description") or "",
+            audio_language=ytdlp_audio_language(info),
             raw_info=info if self.settings.debug else None,
         )
 
-    def _extract_subtitle_info(
-        self,
-        info: Dict[str, Any],
-        original_language: Optional[str] = None,
-    ) -> List[SubtitleInfo]:
-        """
-        从 yt-dlp info 中提取字幕信息。
-
-        优先级排序策略（从高到低）：
-        1. 带 -orig 后缀的字幕（视频原始语言）
-        2. 与视频 language 字段匹配的字幕
-        3. 用户偏好语言（zh-Hans > zh-Hant > zh > en）
-        4. 其他语言
-        5. 同语言下：手动字幕 > 自动字幕
-
-        Args:
-            info: yt-dlp 提取的视频信息
-            original_language: 视频原始语言（如 "en-US", "zh-CN"）
-
-        Returns:
-            按优先级排序的字幕列表
-        """
-        subtitles: List[SubtitleInfo] = []
-
-        # 提取手动字幕
-        if info.get("subtitles"):
-            for lang, formats in info["subtitles"].items():
-                if lang in NON_TRANSCRIPT_LANGS or lang.startswith("live_chat"):
-                    continue
-                url, ext = self._find_best_subtitle_url(formats)
-                if url:
-                    subtitles.append(SubtitleInfo(
-                        lang=lang,
-                        url=url,
-                        ext=ext,
-                        is_auto=False,
-                    ))
-
-        # 提取自动字幕
-        if info.get("automatic_captions"):
-            for lang, formats in info["automatic_captions"].items():
-                if lang in NON_TRANSCRIPT_LANGS or lang.startswith("live_chat"):
-                    continue
-                # 跳过已有手动字幕的语言
-                if any(s.lang == lang and not s.is_auto for s in subtitles):
-                    continue
-                url, ext = self._find_best_subtitle_url(formats)
-                if url:
-                    subtitles.append(SubtitleInfo(
-                        lang=lang,
-                        url=url,
-                        ext=ext,
-                        is_auto=True,
-                    ))
-
-        sort_subtitle_tracks(subtitles, original_language)
-        if subtitles:
-            top = subtitles[0]
-            logger.debug(
-                f"[{self.downloader_name}] Top subtitle: {top.lang} "
-                f"(is_orig={top.lang.endswith('-orig')}, is_auto={top.is_auto})"
-            )
-        return subtitles
-
-    def _find_best_subtitle_url(
-        self, formats: List[Dict[str, Any]]
-    ) -> tuple[Optional[str], str]:
-        """
-        从字幕格式列表中选择最佳 URL。
-
-        优先 json3 格式（便于后续处理）。
-
-        Args:
-            formats: yt-dlp 字幕格式列表
-
-        Returns:
-            (url, ext) 元组
-        """
-        if not formats:
-            return None, ""
-
-        # 优先 json3 格式
-        for fmt in formats:
-            if fmt.get("ext") == "json3":
-                url = fmt.get("url")
-                if url:
-                    return str(url), "json3"
-
-        # 其次 vtt 格式
-        for fmt in formats:
-            if fmt.get("ext") == "vtt":
-                url = fmt.get("url")
-                if url:
-                    return str(url), "vtt"
-
-        # 最后尝试任何可用格式
-        for fmt in formats:
-            url = fmt.get("url")
-            if url:
-                return str(url), fmt.get("ext", "vtt")
-
-        return None, ""
-
     async def download_subtitle(
         self,
-        subtitle: SubtitleInfo,
+        subtitle: SubtitleTrack,
         video_id: str,
         cookie_file: Path,
         output_dir: Path,
@@ -1755,7 +1637,7 @@ class AudioDownloader:
 
         ydl_opts = {
             "cookiefile": str(cookie_file),
-            "format": "bestaudio",
+            "format": select_ytdlp_audio,
             "quiet": True,
             "no_warnings": False,
             "logger": YtDlpLogger(),

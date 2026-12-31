@@ -238,6 +238,7 @@ class YoutubeDataApiDownloader(BaseDownloader):
                 "channel_id": snippet.get("channelId"),
                 "duration": duration,
                 "description": snippet.get("description"),
+                "audio_language": snippet.get("defaultAudioLanguage"),
                 "upload_date": upload_date,
                 "view_count": int(statistics.get("viewCount", 0)) or None,
                 "thumbnail": thumbnail,

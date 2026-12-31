@@ -288,6 +288,12 @@ class Database:
                 )
                 logger.info("Migration: Added 'original_format' column to files table")
 
+            for name, column_type in (("is_auto", "INTEGER"), ("audio_language", "TEXT"),
+                                      ("decision_reason", "TEXT")):
+                if name not in column_names:
+                    await self.execute(f"ALTER TABLE files ADD COLUMN {name} {column_type}")
+                    logger.info(f"Migration: Added '{name}' column to files table")
+
             # Backfill manual uploads when original_format is present
             await self.execute(
                 """
@@ -401,6 +407,9 @@ class Database:
                     language TEXT,
                     upload_source TEXT DEFAULT 'auto',
                     original_format TEXT,
+                    is_auto INTEGER,
+                    audio_language TEXT,
+                    decision_reason TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     last_accessed_at TIMESTAMP,
                     expires_at TIMESTAMP,
@@ -550,16 +559,17 @@ class Database:
                 else:
                     row = await self._fetchone(
                         """
-                        SELECT vr.video_info FROM video_resources vr
-                        WHERE vr.video_id = ? AND EXISTS (
+                        SELECT vr.video_info, EXISTS (
                             SELECT 1 FROM files WHERE video_id = vr.video_id
                             AND file_type = 'audio' AND upload_source = 'manual'
-                        )
+                        ) AS manual_audio FROM video_resources vr WHERE vr.video_id = ?
                         """,
                         (video_id,),
                     )
                     if row is not None:
                         previous = json.loads(row["video_info"]) if row["video_info"] else {}
+                        data["audio_language"] = data["audio_language"] or previous.get("audio_language")
+                    if row is not None and row["manual_audio"]:
                         # Legacy manual uploads didn't record provenance for title/author.
                         fields = previous.get(self.MANUAL_FIELDS_KEY, ("title", "author"))
                         protected = sorted(
@@ -823,20 +833,37 @@ class Database:
     # ==================== File Operations ====================
 
     async def create_file(self, file: FileRecord) -> None:
-        """
-        Create a new file record.
-
-        Args:
-            file: File record to create.
-        """
+        """Publish a file, retaining the ID of an auto transcript refreshed in place."""
         async with self.transaction():
+            if file.file_type == FileType.TRANSCRIPT and file.upload_source == "auto" and file.decision_reason:
+                # SQLite UNIQUE does not match NULL quality. Match the logical key
+                # under the write transaction and retain the historical task's FK.
+                refreshed = await self._fetchone(
+                    """
+                    UPDATE files SET filename = ?, filepath = ?, size = ?, format = ?,
+                        is_auto = ?, audio_language = ?, decision_reason = ?,
+                        last_accessed_at = ?, expires_at = ?
+                    WHERE id = (
+                        SELECT id FROM files WHERE video_id = ? AND file_type = 'transcript'
+                            AND quality IS ? AND language IS ?
+                            AND COALESCE(NULLIF(upload_source, ''), 'auto') = 'auto'
+                        ORDER BY created_at DESC, id LIMIT 1
+                    ) RETURNING id
+                    """,
+                    (file.filename, file.filepath, file.size, file.format, file.is_auto,
+                     file.audio_language, file.decision_reason, file.last_accessed_at,
+                     file.expires_at, file.video_id, file.quality, file.language),
+                )
+                if refreshed is not None:
+                    file.id = refreshed["id"]
+                    return
             await self.execute(
                 """
                 INSERT INTO files (
                     id, video_id, file_type, filename, filepath, size, format,
                     quality, language, upload_source, original_format,
-                    created_at, last_accessed_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, last_accessed_at, expires_at, is_auto, audio_language, decision_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     file.id,
@@ -853,6 +880,9 @@ class Database:
                     file.created_at or datetime.now(timezone.utc),
                     file.last_accessed_at,
                     file.expires_at,
+                    file.is_auto,
+                    file.audio_language,
+                    file.decision_reason,
                 ),
             )
         logger.debug(f"File record created: {file.id} ({file.file_type.value})")
@@ -1995,6 +2025,9 @@ class Database:
             language=row["language"],
             upload_source=upload_source,
             original_format=original_format,
+            is_auto=bool(row["is_auto"]) if row["is_auto"] is not None else None,
+            audio_language=row["audio_language"],
+            decision_reason=row["decision_reason"],
             created_at=row["created_at"],
             last_accessed_at=row["last_accessed_at"],
             expires_at=row["expires_at"],

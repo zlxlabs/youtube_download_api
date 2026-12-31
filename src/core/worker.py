@@ -750,7 +750,7 @@ class DownloadWorker:
             Dict with: audio_file_id, transcript_file_id, reused_audio, reused_transcript
         """
         # Check what's already available (double-check, may have changed)
-        existing_files = await self.file_service.get_all_files_for_video(task.video_id)
+        existing_files = await self.file_service.get_all_files_for_video(task.video_id, for_reuse=True)
         existing_audio = existing_files.get("audio")
         existing_transcript = existing_files.get("transcript")
 
@@ -881,6 +881,7 @@ class DownloadWorker:
                     upload_date=result.video_metadata.upload_date,
                     view_count=result.video_metadata.view_count,
                     thumbnail=result.video_metadata.thumbnail,
+                    audio_language=first_result.video_metadata.audio_language or result.video_metadata.audio_language,
                 )
 
                 # 仅在本次真正探测字幕时写入三态；纯音频/未探测不得覆写。
@@ -915,15 +916,20 @@ class DownloadWorker:
                 reused_transcript = existing_transcript is not None
                 transcript_downloader: Optional[str] = None
 
-                if result.transcript_path and result.transcript_path.exists():
+                if not audio_fallback and result.transcript_path and result.transcript_path.exists():
                     if existing_transcript is None:
-                        # 没有缓存，保存新字幕
-                        lang = self._extract_language(result.transcript_path)
+                        provenance = result.subtitle_provenance
+                        if provenance is None:
+                            raise DownloaderError(
+                                "Downloaded transcript has no admission evidence",
+                                error_code=ErrorCode.DOWNLOAD_FAILED, downloader=result.downloader,
+                                operation="transcript",
+                            )
                         transcript_file = await self.file_service.create_file_record(
                             video_id=task.video_id,
                             file_type=FileType.TRANSCRIPT,
                             source_path=result.transcript_path,
-                            language=lang,
+                            subtitle_provenance=provenance,
                             video_title=video_info.title,
                         )
                         transcript_file_id = transcript_file.id
@@ -972,6 +978,7 @@ class DownloadWorker:
                         upload_date=first_result.video_metadata.upload_date,
                         view_count=first_result.video_metadata.view_count,
                         thumbnail=first_result.video_metadata.thumbnail,
+                        audio_language=first_result.video_metadata.audio_language,
                     )
 
                     await self._update_video_resource(
@@ -1174,7 +1181,7 @@ class DownloadWorker:
         probing = False
         result: dict
         try:
-            existing_files = await self.file_service.get_all_files_for_video(task.video_id)
+            existing_files = await self.file_service.get_all_files_for_video(task.video_id, for_reuse=True)
             existing_transcript = existing_files.get("transcript")
             if existing_transcript:
                 result = {
@@ -1221,21 +1228,6 @@ class DownloadWorker:
                 await self._trigger_ban_from_error(e, probe_accounted=probing)
             logger.warning(f"Task {task.id}: Transcript fallback failed ({type(e).__name__}): {e}")
             return False
-
-    def _extract_language(self, filepath: Path) -> str:
-        """
-        Extract language code from transcript filename.
-
-        Args:
-            filepath: Transcript file path.
-
-        Returns:
-            Language code.
-        """
-        parts = filepath.stem.split(".")
-        if len(parts) >= 2:
-            return parts[-1]
-        return "unknown"
 
     async def _update_task_completed_with_retry(
         self,

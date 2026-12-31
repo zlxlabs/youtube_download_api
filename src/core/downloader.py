@@ -21,6 +21,7 @@ from yt_dlp.networking.impersonate import ImpersonateTarget
 from src.config import Settings
 from src.core.ytdlp_error_map import map_ytdlp_error
 from src.db.models import ErrorCode, VideoInfo
+from src.services.subtitle_policy import SubtitleProvenance, admit_subtitle, ytdlp_audio_language, ytdlp_subtitle_tracks
 from src.services.tikhub_service import TikHubService
 from src.utils.logger import logger
 
@@ -134,6 +135,7 @@ class DownloadResult:
     audio_path: Optional[Path] = None  # May be None for transcript_only mode
     transcript_path: Optional[Path] = None
     has_transcript: Optional[bool] = None  # None: 探测或获取未成功
+    subtitle_provenance: SubtitleProvenance | None = None
 
 
 @dataclass
@@ -143,6 +145,7 @@ class TranscriptOnlyResult:
     video_info: VideoInfo
     has_transcript: bool  # Whether video has available transcript
     transcript_path: Optional[Path] = None  # Path to subtitle file if fetched
+    subtitle_provenance: SubtitleProvenance | None = None
 
 
 @dataclass
@@ -162,7 +165,6 @@ class _InfoExtractionResult:
     video_info: VideoInfo
     video_id: str
     raw_info: dict[str, Any]  # Raw yt-dlp info for subtitle URL extraction
-    has_subtitle: bool  # Whether video has available subtitles
 
 
 class DownloadError(Exception):
@@ -375,6 +377,8 @@ class YouTubeDownloader:
         video_url: str,
         output_dir: Path,
         progress_callback: Optional[Callable[[int], None]] = None,
+        *,
+        audio_language: str | None = None,
     ) -> DownloadResult:
         """
         Download video audio and fetch transcript via TikHub API.
@@ -424,9 +428,14 @@ class YouTubeDownloader:
 
             # Step 2: Fetch subtitle via TikHub API (non-blocking, failure doesn't affect audio)
             has_transcript: Optional[bool]
+            provenance = None
+            audio_result.video_info.audio_language = (
+                audio_result.video_info.audio_language or audio_language
+            )
             try:
-                transcript_path = await self._fetch_subtitle_via_tikhub(
+                transcript_path, provenance = await self._fetch_subtitle_via_tikhub(
                     audio_result.raw_info, output_dir, audio_result.video_id,
+                    audio_result.video_info.audio_language,
                 )
                 has_transcript = transcript_path is not None
             except Exception as e:
@@ -443,6 +452,7 @@ class YouTubeDownloader:
                 audio_path=audio_result.audio_path,
                 transcript_path=transcript_path,
                 has_transcript=has_transcript,
+                subtitle_provenance=provenance,
             )
 
         except DownloadCancelledError:
@@ -476,20 +486,28 @@ class YouTubeDownloader:
         raw_info: dict[str, Any],
         output_dir: Path,
         video_id: str,
-    ) -> Optional[Path]:
-        """Fetch the best known yt-dlp language without querying TikHub's directory."""
-        subtitles = self._tikhub_service.extract_subtitle_urls(raw_info)
-        if not subtitles:
-            return None
-        language_code = subtitles[0].lang
+        audio_language: str | None = None,
+    ) -> tuple[Path | None, SubtitleProvenance | None]:
+        """Fetch only an admitted track, using the upstream TikHub language code."""
+        selection = admit_subtitle(
+            ytdlp_subtitle_tracks(raw_info), audio_language=ytdlp_audio_language(raw_info) or audio_language,
+            title=raw_info.get("title") or "", description=raw_info.get("description") or "",
+            policy=self.settings.subtitle_policy,
+        )
+        if selection is None:
+            return None, None
+        _, provenance = selection
+        language_code = f"a.{provenance.language}" if provenance.is_auto else provenance.language
         output_path = output_dir / f"{video_id}.{language_code}.srt"
         await self._tikhub_service.fetch_subtitle(video_id, language_code, output_path)
-        return output_path
+        return output_path, provenance
 
     async def extract_transcript_only(
         self,
         video_url: str,
         output_dir: Path,
+        *,
+        audio_language: str | None = None,
     ) -> TranscriptOnlyResult:
         """
         Extract video info and fetch transcript only (no audio download).
@@ -542,22 +560,10 @@ class YouTubeDownloader:
                 logger.info("Transcript extraction cancelled after info extraction")
                 raise DownloadCancelledError("Extraction cancelled after info extraction")
 
-            if not info_result.has_subtitle:
-                logger.info(
-                    f"No subtitle available for video {info_result.video_id}, "
-                    "audio download required for ASR"
-                )
-                return TranscriptOnlyResult(
-                    video_info=info_result.video_info,
-                    has_transcript=False,
-                    transcript_path=None,
-                )
-
-            # Fetch subtitle via TikHub API
-            transcript_path = await self._fetch_subtitle_via_tikhub(
-                info_result.raw_info,
-                output_dir,
-                info_result.video_id,
+            info_result.video_info.audio_language = info_result.video_info.audio_language or audio_language
+            transcript_path, provenance = await self._fetch_subtitle_via_tikhub(
+                info_result.raw_info, output_dir, info_result.video_id,
+                info_result.video_info.audio_language,
             )
 
             logger.info(f"Transcript extraction completed: {info_result.video_id}")
@@ -567,6 +573,7 @@ class YouTubeDownloader:
                 video_info=info_result.video_info,
                 has_transcript=bool(transcript_path),
                 transcript_path=transcript_path,
+                subtitle_provenance=provenance,
             )
 
         except DownloadCancelledError:
@@ -617,21 +624,7 @@ class YouTubeDownloader:
             video_id = info["id"]
             video_info = self._extract_video_info(info)
 
-            # Check if subtitles are available (exclude non-transcript items like live_chat)
-            subtitle_infos = self._tikhub_service.extract_subtitle_urls(info)
-            has_subtitle = bool(subtitle_infos)
-
-            logger.info(
-                f"[POT] Video {video_id}: has_subtitle={has_subtitle}, "
-                f"title='{info.get('title', 'N/A')[:50]}'"
-            )
-
-            return _InfoExtractionResult(
-                video_info=video_info,
-                video_id=video_id,
-                raw_info=info,
-                has_subtitle=has_subtitle,
-            )
+            return _InfoExtractionResult(video_info=video_info, video_id=video_id, raw_info=info)
 
     def _build_download_opts(
         self,
@@ -832,6 +825,7 @@ class YouTubeDownloader:
             upload_date=info.get("upload_date"),
             view_count=info.get("view_count"),
             thumbnail=info.get("thumbnail"),
+            audio_language=ytdlp_audio_language(info),
         )
 
     def _find_audio_file(self, output_dir: Path, video_id: str) -> Optional[Path]:
@@ -975,6 +969,7 @@ async def get_video_info(video_url: str, settings: Settings) -> VideoInfo:
             upload_date=info.get("upload_date"),
             view_count=info.get("view_count"),
             thumbnail=info.get("thumbnail"),
+            audio_language=ytdlp_audio_language(info),
             live_broadcast_content=_map_live_status_to_broadcast_content(
                 info.get("live_status")
             ),

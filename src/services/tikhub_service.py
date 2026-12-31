@@ -5,10 +5,8 @@ Uses TikHub's YouTube Web V2 API to fetch subtitles by video and language.
 """
 
 import asyncio
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
-from urllib.parse import parse_qs, urlparse
+from typing import Any
 
 import httpx
 
@@ -19,30 +17,6 @@ TIKHUB_WEB_V2 = "https://api.tikhub.io/api/v1/youtube/web_v2"
 CAPTIONS = "get_video_captions"
 CAPTION_POLL_LIMIT = 10
 CAPTION_POLL_INTERVAL = 2
-
-# Subtitle language priority: Chinese > English > Others
-SUBTITLE_PRIORITY = [
-    "zh-Hans",  # Simplified Chinese
-    "zh-Hant",  # Traditional Chinese
-    "zh",       # Chinese (generic)
-    "en",       # English
-]
-
-# Non-transcript subtitle "languages" exposed by yt-dlp
-NON_TRANSCRIPT_LANGS = {
-    "live_chat",
-    "live_chat_replay",
-}
-
-
-@dataclass
-class SubtitleInfo:
-    """Subtitle URL information extracted from yt-dlp."""
-
-    lang: str
-    url: str
-    is_auto: bool = False
-
 
 class TikHubError(Exception):
     """TikHub response does not satisfy the web_v2 contract."""
@@ -119,105 +93,12 @@ class TikHubService:
         Args:
             settings: Application settings containing TikHub API key.
         """
-        self.settings = settings
         self.api_key = settings.tikhub_api_key
 
     @property
     def is_available(self) -> bool:
         """Check if TikHub service is configured and available."""
         return bool(self.api_key)
-
-    def extract_subtitle_urls(self, info: dict[str, Any]) -> list[SubtitleInfo]:
-        """
-        Extract subtitle URLs from yt-dlp video info.
-
-        Args:
-            info: yt-dlp extracted video information.
-
-        Returns:
-            List of SubtitleInfo objects sorted by language priority.
-        """
-        subtitles: list[SubtitleInfo] = []
-
-        # Extract manual subtitles
-        if info.get("subtitles"):
-            for lang, formats in info["subtitles"].items():
-                if not self._is_valid_subtitle_lang(lang):
-                    continue
-                url = self._find_best_subtitle_url(formats)
-                if url:
-                    subtitles.append(SubtitleInfo(lang=lang, url=url, is_auto=False))
-
-        # yt-dlp also exposes machine-translated tracks and synthetic `-orig` keys.
-        # Use the original track's actual language, not a translation target/key.
-        for formats in info.get("automatic_captions", {}).values():
-            url = self._find_best_subtitle_url(formats)
-            if not url:
-                continue
-            query = parse_qs(urlparse(url).query)
-            lang = query.get("lang", [""])[0]
-            if self._is_valid_subtitle_lang(lang) and "tlang" not in query:
-                code = f"a.{lang}"
-                if not any(s.lang in (lang, code) for s in subtitles):
-                    subtitles.append(SubtitleInfo(lang=code, url=url, is_auto=True))
-
-        # Sort by priority
-        def priority_key(s: SubtitleInfo) -> tuple[int, int]:
-            try:
-                lang_priority = SUBTITLE_PRIORITY.index(s.lang.removeprefix("a."))
-            except ValueError:
-                lang_priority = len(SUBTITLE_PRIORITY)
-            # Prefer manual over auto
-            auto_priority = 1 if s.is_auto else 0
-            return (lang_priority, auto_priority)
-
-        subtitles.sort(key=priority_key)
-        return subtitles
-
-    def _is_valid_subtitle_lang(self, lang: str) -> bool:
-        """
-        Determine whether a subtitle language represents a real transcript.
-
-        Filters out non-transcript streams like live chat replays.
-        """
-        if not lang:
-            return False
-        normalized = lang.strip().lower()
-        if normalized in NON_TRANSCRIPT_LANGS:
-            return False
-        if normalized.startswith("live_chat"):
-            return False
-        return True
-
-    def _find_best_subtitle_url(self, formats: list[dict[str, Any]]) -> Optional[str]:
-        """
-        Find the best subtitle URL from available formats.
-
-        Prefers json3 format when extracting the original track language from its URL.
-
-        Args:
-            formats: List of subtitle format dictionaries.
-
-        Returns:
-            Best subtitle URL or None.
-        """
-        if not formats:
-            return None
-
-        # Prefer json3 format when identifying the original track.
-        for fmt in formats:
-            if fmt.get("ext") == "json3":
-                url = fmt.get("url")
-                if url:
-                    return str(url)
-
-        # Fallback to first available
-        for fmt in formats:
-            url = fmt.get("url")
-            if url:
-                return str(url)
-
-        return None
 
     async def fetch_subtitle(
         self, video_id: str, language_code: str, output_path: Path

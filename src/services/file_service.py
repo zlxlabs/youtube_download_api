@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 from src.config import Settings
 from src.db.database import Database
 from src.db.models import FileRecord, FileType
+from src.services.subtitle_policy import SubtitleProvenance
 from src.utils.helpers import get_expiry_time, sanitize_filename
 from src.utils.logger import logger
 
@@ -65,6 +66,7 @@ class FileService:
         video_title: Optional[str] = None,
         upload_source: Optional[str] = None,
         original_format: Optional[str] = None,
+        subtitle_provenance: SubtitleProvenance | None = None,
     ) -> FileRecord:
         """
         Create a file record and move file to storage.
@@ -146,7 +148,10 @@ class FileService:
             size=file_size,
             format=file_format,
             quality=quality,
-            language=language,
+            language=subtitle_provenance.language if subtitle_provenance else language,
+            is_auto=subtitle_provenance.is_auto if subtitle_provenance else None,
+            audio_language=subtitle_provenance.audio_language if subtitle_provenance else None,
+            decision_reason=subtitle_provenance.decision_reason if subtitle_provenance else None,
             upload_source=upload_source or "auto",
             original_format=original_format,
             created_at=now,
@@ -276,7 +281,17 @@ class FileService:
 
         return record
 
-    async def get_all_files_for_video(self, video_id: str) -> dict[str, Optional[FileRecord]]:
+    def is_reusable_transcript(self, record: FileRecord) -> bool:
+        return record.file_type == FileType.TRANSCRIPT and (
+            record.upload_source == "manual"
+            or (record.decision_reason is not None and (
+                self.settings.subtitle_policy != "manual_only" or record.is_auto is False
+            ))
+        )
+
+    async def get_all_files_for_video(
+        self, video_id: str, *, for_reuse: bool = False,
+    ) -> dict[str, Optional[FileRecord]]:
         """
         Get all valid files for a video.
 
@@ -297,6 +312,8 @@ class FileService:
         files = await self.db.get_files_by_video(video_id)
 
         for record in files:
+            if for_reuse and record.file_type == FileType.TRANSCRIPT and not self.is_reusable_transcript(record):
+                continue
             file_path = self.data_dir / record.filepath
             if not file_path.exists():
                 logger.warning(f"Cleaning up stale file record: {record.id}")
