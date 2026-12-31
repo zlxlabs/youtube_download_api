@@ -95,15 +95,21 @@ async def test_duration_zero_survives_multipart_and_late_automatic_refresh(stack
 
 
 @pytest.mark.asyncio
-async def test_file_registration_error_rolls_back_manual_metadata(stack, monkeypatch):
+async def test_file_registration_error_rolls_back_manual_metadata(stack, monkeypatch, tmp_path):
     client, service, _, _ = stack
     db = service.db
     await db.get_or_create_video_resource(VIDEO_ID)
     await db.update_video_resource(VIDEO_ID, VideoInfo(duration=123))
+    source = tmp_path / "legacy.m4a"
+    source.write_bytes(b"legacy")
+    legacy = await service.file_service.create_file_record(VIDEO_ID, FileType.AUDIO, source, quality="128")
     create_file = db.create_file
+    writes = []
 
-    async def fail_after_insert(record):
-        await create_file(record)
+    async def fail_after_insert(record, **kwargs):
+        await create_file(record, **kwargs)
+        writes.append(((await db.get_file(legacy.id)).is_superseded,
+                       (await db.get_file_by_video(VIDEO_ID, FileType.AUDIO)).id == record.id))
         raise RuntimeError("file registration failed")
 
     monkeypatch.setattr(db, "create_file", fail_after_insert)
@@ -112,6 +118,38 @@ async def test_file_registration_error_rolls_back_manual_metadata(stack, monkeyp
         files={"file": ("user.mp4", b"upload fixture", "video/mp4")},
     )
     assert response.status_code == 500
+    assert writes == [(True, True)]
     assert (await db.get_video_resource(VIDEO_ID)).video_info.duration == 123
-    assert await db.get_files_by_video(VIDEO_ID) == []
-    assert list(service.settings.audio_dir.iterdir()) == []
+    active = await db.get_file_by_video(VIDEO_ID, FileType.AUDIO)
+    assert active.id == legacy.id and not active.is_superseded
+    assert [row.id for row in await db.get_files_by_video(VIDEO_ID)] == [legacy.id]
+    assert list(service.settings.audio_dir.iterdir()) == [service.settings.data_dir / legacy.filepath]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_kind, proof, status", [
+    ("auto", None, 200),
+    ("auto", "original_audio_locked", 409),
+    ("auto", "single_audio_stream", 409),
+    ("manual", None, 409),
+])
+async def test_manual_upload_conflict_status_uses_audio_proof(stack, tmp_path, source_kind, proof, status):
+    client, service, _, _ = stack
+    await service.db.get_or_create_video_resource(VIDEO_ID)
+    await service.db.update_video_resource(VIDEO_ID, VideoInfo(title="Fixture"))
+    source = tmp_path / "existing.m4a"
+    source.write_bytes(b"existing")
+    existing = await service.file_service.create_file_record(
+        VIDEO_ID, FileType.AUDIO, source, quality="128", upload_source=source_kind, audio_decision_reason=proof,
+    )
+    response = await client.post(
+        "/api/v1/manual-upload", data={"video_url": VIDEO_URL},
+        files={"file": ("user.mp4", b"upload fixture", "video/mp4")},
+    )
+    assert response.status_code == status, response.text
+    active = await service.db.get_file_by_video(VIDEO_ID, FileType.AUDIO)
+    if status == 200:
+        assert active.id != existing.id and active.upload_source == "manual"
+        assert response.json()["files"]["audio"]["url"] == f"/api/v1/files/{active.id}.m4a"
+    else:
+        assert active.id == existing.id

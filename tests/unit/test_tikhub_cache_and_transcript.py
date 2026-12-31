@@ -64,15 +64,17 @@ class FakeTikHubAPI:
     poll_states: list[str] = field(default_factory=list)
     requests: list[tuple[str, dict[str, str]]] = field(default_factory=list)
     audio_requests: list[httpx.Request] = field(default_factory=list)
+    expected_audio_url: str = AUDIO_URL
+    audio_content: bytes = AUDIO_CONTENT
 
     def params_for(self, endpoint: str) -> list[dict[str, str]]:
         return [params for path, params in self.requests if path == f"{WEB_V2}/{endpoint}"]
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
-        if str(request.url) == AUDIO_URL:
+        if str(request.url) == self.expected_audio_url:
             self.audio_requests.append(request)
-            return httpx.Response(200, content=AUDIO_CONTENT)
+            return httpx.Response(200, content=self.audio_content)
         assert request.url.host == "api.tikhub.io"
         assert request.headers["Authorization"] == "Bearer tikhub-test-key"
         assert request.headers["accept"] == "application/json"
@@ -187,7 +189,140 @@ async def _files_for(stack: TikHubStack) -> dict:
 def _assert_audio_bytes(stack: TikHubStack, files: dict) -> None:
     audio_record = files["audio"]
     assert audio_record is not None
-    assert (stack.settings.data_dir / audio_record.filepath).read_bytes() == AUDIO_CONTENT
+    assert (stack.settings.data_dir / audio_record.filepath).read_bytes() == stack.fake.audio_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case, expected", [
+    ("single", "single_audio_stream"),
+    ("original-query", "original_audio_locked"),
+    ("original-xtags", "original_audio_locked"),
+    ("original-sibling", "original_audio_locked"),
+    ("missing-url", None),
+    ("unsupported-mime", None),
+    ("two-unmarked", None),
+])
+async def test_tikhub_audio_proof_controls_second_worker_request(stack, case, expected):
+    streams = json.loads((Path(__file__).parents[1] / "fixtures/youtube_single_track_audio_formats.json").read_text())
+    selected = streams[1]
+    if case == "original-sibling":
+        selected = streams[-1] | {"audioTrack": {"id": "zh.main"}}
+        streams = [
+            streams[1] | {"audioTrack": {"id": "en.main"}},
+            {"audio_track": {"id": "zh.main", "isOriginal": True}, "signatureCipher": "opaque"},
+            selected,
+        ]
+    elif case.startswith("original-"):
+        tag = ("ACONT=ORIGINAL&LANG=zh-Hans" if case == "original-query" else
+               "xtags=acont%3Doriginal%3Alang%3Dzh-Hans")
+        selected = {**streams[-1], "url": AUDIO_URL + "&" + tag}
+        streams = [{**streams[1], "url": AUDIO_URL + "&acont=dubbed-auto&lang=en"}, selected]
+    elif case != "single":
+        selected = {**selected, "audioTrack": {"id": "en.secondary"}}
+        if case == "missing-url":
+            other = {"audio_track": {"id": "zh.main"}, "signatureCipher": "opaque"}
+        elif case == "unsupported-mime":
+            other = {"mime_type": "audio/ogg", "url": AUDIO_URL + "&other=1", "language": "zh"}
+        else:
+            other = {**streams[-1], "audioTrack": {"id": "en.alternate"}}
+        streams = [selected, other]
+    stack.fake.expected_audio_url = selected["url"]
+    if selected["ext"] == "webm":
+        stack.fake.audio_content = b"\x1a\x45\xdf\xa3 fixture WebM"
+    stack.fake.streams["adaptive_formats"] = streams
+    stack.fake.streams["formats"][0]["audioTrack"] = {"id": "video-only"}
+    worker = _make_worker(stack)
+    first = await _run_task(stack, worker, True, False, "first")
+    second = await _run_task(stack, worker, True, False, "second")
+    assert first.status == second.status == TaskStatus.COMPLETED
+    old = await stack.db.get_file(first.audio_file_id)
+    active = await stack.db.get_file_by_video(TEST_VIDEO_ID, FileType.AUDIO)
+    assert (active.id, active.decision_reason) == (second.audio_file_id, expected)
+    assert old.decision_reason == expected
+    assert old.format == active.format == selected["ext"]
+    assert second.reused_audio is (expected is not None)
+    assert old.is_superseded is (expected is None)
+    assert (first.audio_file_id == second.audio_file_id) is (expected is not None)
+    assert [str(request.url) for request in stack.fake.audio_requests] == [selected["url"]] * (1 if expected else 2)
+    _assert_audio_bytes(stack, {"audio": old})
+    _assert_audio_bytes(stack, {"audio": active})
+
+
+@pytest.mark.asyncio
+async def test_tikhub_missing_original_url_does_not_download_dub(stack):
+    stack.fake.streams["adaptive_formats"] = [
+        {"itag": 140, "audioTrack": {"id": "zh.4"}},
+        {"itag": 140, "url": AUDIO_URL + "&xtags=acont=dubbed-auto:lang=en"},
+    ]
+    with pytest.raises(DownloaderError, match="No original audio URL available"):
+        await stack.manager.downloaders[0].download_resources(
+            TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp, include_transcript=False,
+        )
+    assert stack.fake.audio_requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original", [
+    {"audio_track": {"id": "zh.main", "isOriginal": True}, "signatureCipher": "opaque"},
+    {"audioTrack": {"id": "zh.4"}, "mime_type": "audio/ogg", "url": AUDIO_URL + "&other=1"},
+])
+async def test_tikhub_refuses_unverified_alternate_when_original_is_unavailable(stack, original):
+    stack.fake.streams["adaptive_formats"] = [
+        original, {"itag": 140, "url": AUDIO_URL, "audioTrack": {"id": "en.main"}},
+    ]
+    downloader = stack.manager.downloaders[0]
+    with pytest.raises(TikHubError, match="No original audio URL available"):
+        await downloader._select_audio_url(TEST_VIDEO_ID)
+    assert stack.fake.params_for("get_video_streams_v2") == [{"video_id": TEST_VIDEO_ID}]
+    assert stack.fake.audio_requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original", [
+    {"itag": 251, "isOriginal": True, "signatureCipher": "opaque"},
+    {"audioQuality": "AUDIO_QUALITY_MEDIUM", "url": AUDIO_URL + "&acont=original"},
+    {"acodec": "opus", "isOriginal": True},
+    {"audioChannels": 2, "audio_track_type": "ORIGINAL", "original": True},
+])
+async def test_tikhub_catalog_keeps_originals_without_audio_markers(stack, original):
+    stack.fake.streams["adaptive_formats"] = [
+        original, {"itag": 140, "url": AUDIO_URL, "audioTrack": {"id": "en.main"}},
+    ]
+    downloader = stack.manager.downloaders[0]
+    with pytest.raises(TikHubError, match="No original audio URL available"):
+        await downloader._select_audio_url(TEST_VIDEO_ID)
+    assert stack.fake.params_for("get_video_streams_v2") == [{"video_id": TEST_VIDEO_ID}]
+    assert stack.fake.audio_requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manifest_url", [
+    "https://manifest.googlevideo.com/api/audio/media?id=audio.m3u8", "https://manifest.googlevideo.com/a.mpd",
+])
+async def test_tikhub_prefers_direct_encoding_of_manifest_original(stack, manifest_url):
+    stack.fake.streams["adaptive_formats"] = [
+        {"itag": 140, "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"", "audioTrack": {"id": "zh.main"},
+         "url": manifest_url, "protocol": "m3u8_native"},
+        {"itag": 140, "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"", "audioTrack": {"id": "zh.main"},
+         "url": AUDIO_URL, "audioIsDefault": True},
+        {"itag": 140, "url": AUDIO_URL + "&alternate=1", "audioTrack": {"id": "en.main"}},
+    ]
+    downloader = stack.manager.downloaders[0]
+    assert await downloader._select_audio_url(TEST_VIDEO_ID) == (AUDIO_URL, "m4a", "original_audio_locked")
+    assert stack.fake.audio_requests == []
+
+
+@pytest.mark.asyncio
+async def test_tikhub_refuses_manifest_only_original(stack):
+    stack.fake.streams["adaptive_formats"] = [
+        {"itag": 140, "mime_type": "audio/mp4", "audioTrack": {"id": "zh.main"}, "isOriginal": True,
+         "url": "https://manifest.googlevideo.com/api/audio/media?id=audio.m3u8", "protocol": "m3u8_native"},
+        {"itag": 140, "url": AUDIO_URL, "audioTrack": {"id": "en.main"}},
+    ]
+    downloader = stack.manager.downloaders[0]
+    with pytest.raises(TikHubError, match="No original audio URL available"):
+        await downloader._select_audio_url(TEST_VIDEO_ID)
+    assert stack.fake.audio_requests == []
 
 
 @pytest.fixture

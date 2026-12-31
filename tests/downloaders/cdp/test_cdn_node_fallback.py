@@ -204,7 +204,7 @@ async def test_cdn_fallback_succeeds_after_403(audio_downloader, audio_info, tmp
         )
 
     assert result is not None
-    assert result.exists()
+    assert result[0].exists()
     # 第一次（原始节点 403）+ 第二次（备用节点成功）
     assert call_count["n"] == 2
 
@@ -233,7 +233,7 @@ async def test_cdn_fallback_all_nodes_fail_then_ytdlp(audio_downloader, audio_in
     async def mock_ytdlp(video_url, cookie_file, output_dir, expected_filename):
         ytdlp_called["called"] = True
         fake_file.write_bytes(b"ytdlp audio")
-        return fake_file
+        return fake_file, None
 
     with (
         patch.object(audio_downloader, "_download_with_curl_cffi_multipart", mock_curl_multipart),
@@ -250,7 +250,7 @@ async def test_cdn_fallback_all_nodes_fail_then_ytdlp(audio_downloader, audio_in
         )
 
     assert ytdlp_called["called"] is True
-    assert result == fake_file
+    assert result == (fake_file, None)
 
 
 @pytest.mark.asyncio
@@ -286,7 +286,7 @@ async def test_no_cdn_fallback_when_url_has_single_node(audio_downloader, tmp_pa
 
     async def mock_ytdlp(video_url, cookie_file, output_dir, expected_filename):
         fake_file.write_bytes(b"ytdlp audio")
-        return fake_file
+        return fake_file, None
 
     with (
         patch.object(audio_downloader, "_download_with_curl_cffi_multipart", mock_curl_multipart),

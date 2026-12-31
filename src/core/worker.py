@@ -910,6 +910,7 @@ class DownloadWorker:
                         video_id=task.video_id,
                         file_type=FileType.AUDIO,
                         source_path=result.audio_path,
+                        audio_decision_reason=result.audio_decision_reason,
                         quality=str(self.settings.audio_quality),
                         video_title=video_info.title,
                     )

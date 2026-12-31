@@ -196,3 +196,206 @@ def ytdlp_audio_language(info: dict[str, Any]) -> str | None:
     if len({language_family(language) for language in strongest}) == 1:
         return strongest[0]
     return None
+
+
+ORIGINAL_AUDIO_LOCKED = "original_audio_locked"
+SINGLE_AUDIO_STREAM = "single_audio_stream"
+AUDIO_REUSE_REASONS = (ORIGINAL_AUDIO_LOCKED, SINGLE_AUDIO_STREAM)
+
+
+def _audio_track(stream: dict[str, Any]) -> dict[str, Any]:
+    for key in ("audioTrack", "audio_track"):
+        track = stream.get(key)
+        if isinstance(track, dict) and track:
+            return track
+    return {}
+
+
+def _audio_tags(stream: dict[str, Any]) -> dict[str, list[str]]:
+    tags: dict[str, list[str]] = {}
+    url = stream.get("url")
+    if isinstance(url, str):
+        for key, values in _query(url).items():
+            key = key.lower()
+            if key == "xtags":
+                for value in values:
+                    for entry in value.split(":"):
+                        name, sep, tag = entry.partition("=")
+                        if sep:
+                            tags.setdefault(name.lower(), []).append(tag.lower())
+            else:
+                tags.setdefault(key, []).extend(value.lower() for value in values)
+    return tags
+
+
+def _audio_preference(stream: dict[str, Any]) -> float:
+    preference = stream.get("language_preference")
+    return preference if isinstance(preference, (int, float)) else -1
+
+
+def original_audio_rank(stream: dict[str, Any]) -> int:
+    """Reject dubs even when the source also claims the stream is original/default."""
+    track = _audio_track(stream)
+    contents = _audio_tags(stream).get("acont", [])
+    track_id = str(track.get("id") or "").lower()
+    markers = (stream.get("format_note"), track.get("displayName"), track.get("display_name"),
+               stream.get("audioTrackType"), track.get("audioTrackType"), track_id)
+    if ("dubbed-auto" in str(stream.get("url") or "").lower()
+            or any("dubbed" in str(marker).lower() for marker in (*contents, *markers)) or any(
+                data.get(key) is True for data in (stream, track) for key in ("isDubbed", "is_dubbed")
+            )):
+        return -1
+    if "original" in contents or re.search(r"\.4(?:\D|$)", track_id) or "original" in track_id or any(
+        data.get(key) is True for data in (stream, track)
+        for key in ("original", "isOriginal", "audioIsDefault")
+    ):
+        return 1
+    return 0
+
+
+AudioTrackIdentity = str | tuple[str | None, str | None]
+_AUDIO_METADATA_FIELDS = (
+    "audioQuality", "audio_quality", "audioChannels", "audio_channels", "audioSampleRate",
+    "audio_sample_rate", "audioTrackType", "audio_track_type",
+)
+
+
+def _explicit_audio_track_id(stream: dict[str, Any]) -> str | None:
+    """Only an explicit track id may carry original proof to another encoding of the same track."""
+    track_id = str(_audio_track(stream).get("id") or "").strip().lower()
+    return track_id or None
+
+
+def audio_track_identity(stream: dict[str, Any]) -> AudioTrackIdentity | None:
+    track = _audio_track(stream)
+    label = track.get("id") or track.get("displayName") or track.get("display_name")
+    if isinstance(label, str) and label.strip():
+        return label.strip().lower()
+    tags = _audio_tags(stream)
+    languages = (stream.get("language"), track.get("language"), track.get("languageCode"),
+                 track.get("language_code"), track.get("lang"), *tags.get("lang", ()))
+    family = next((family for lang in languages if (family := language_family(lang))), None)
+    content = next((tag for tag in tags.get("acont", ()) if tag), None)
+    return (family, content) if family or content else None
+
+
+def original_audio_identities(streams: Iterable[dict[str, Any]]) -> set[str | None]:
+    """None records an original without an explicit track id; it never matches another stream."""
+    return {_explicit_audio_track_id(stream) for stream in streams if original_audio_rank(stream) > 0}
+
+
+def catalog_audio_rank(stream: dict[str, Any], originals: set[str | None]) -> int:
+    rank = original_audio_rank(stream)
+    if rank == 0 and originals:
+        track_id = _explicit_audio_track_id(stream)
+        if track_id is not None and track_id in originals:
+            return 1
+    return rank
+
+
+def is_direct_audio_format(fmt: dict[str, Any]) -> bool:
+    """False for HLS/DASH manifests, which are text playlists rather than media bytes."""
+    protocol = str(fmt.get("protocol") or "").lower()
+    url = str(fmt.get("url") or "").lower()
+    return not any(marker in protocol for marker in ("http_dash_segments", "m3u8")) and not any(
+        marker in url for marker in (".mpd", ".m3u8", "manifest")
+    )
+
+
+def _unlabeled_encoding_variant(stream: dict[str, Any]) -> tuple[int, bool, bool] | None:
+    format_id = str(stream.get("format_id") or "").strip().lower()
+    if re.fullmatch(r"\d+-\d+(?:-drc)?", format_id):
+        return None
+    tags = _audio_tags(stream)
+    itag = stream.get("itag")
+    if isinstance(itag, int) and not isinstance(itag, bool):
+        number = itag
+    elif isinstance(itag, str) and re.fullmatch(r"\d+", itag):
+        number = int(itag)
+    elif match := re.fullmatch(r"(\d+)(?:-drc)?", format_id):
+        number = int(match[1])
+    else:
+        url_itag = next((tag for tag in tags.get("itag", ()) if re.fullmatch(r"\d+", tag)), None)
+        if url_itag is None:
+            return None
+        number = int(url_itag)
+    is_drc = format_id.endswith("-drc") or "1" in tags.get("drc", ())
+    return number, is_drc, not is_direct_audio_format(stream)
+
+
+def _single_audio_track(selected: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
+    identity = audio_track_identity(selected)
+    if not rows or any(audio_track_identity(row) != identity for row in rows):
+        return False
+    if identity is not None:
+        return True
+    selected_variant = _unlabeled_encoding_variant(selected)
+    if len(rows) == 1:
+        row = rows[0]
+        variant = _unlabeled_encoding_variant(row)
+        return (selected is row or (bool(selected.get("url")) and selected["url"] == row.get("url"))
+                or selected_variant is None or variant is None or selected_variant == variant)
+    # Repeated encoding slots or ambiguous format IDs can hide distinct unlabeled tracks.
+    variants = {_unlabeled_encoding_variant(row) for row in rows}
+    return None not in variants and len(variants) == len(rows) and selected_variant in variants
+
+
+def audio_lock_reason(
+    selected: dict[str, Any] | None, all_audio_streams: Iterable[dict[str, Any]],
+) -> str | None:
+    if selected is not None:
+        rows = list(all_audio_streams)
+        originals = original_audio_identities(rows)
+        rank = catalog_audio_rank(selected, originals)
+        if rank > 0:
+            return ORIGINAL_AUDIO_LOCKED
+        if (rank == 0 and not originals and all(original_audio_rank(row) >= 0 for row in rows)
+                and _single_audio_track(selected, rows)):
+            return SINGLE_AUDIO_STREAM
+    logger.info("AUDIO-LOCK-UNVERIFIED: no original-audio proof for selected stream")
+    return None
+
+
+def _ytdlp_audio_streams(info: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    return (fmt for fmt in info.get("formats") or [] if isinstance(fmt, dict)
+            and fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "none"))
+
+
+def select_ytdlp_audio(
+    context: dict[str, Any], *, audio_quality: int | None = None,
+) -> Iterable[dict[str, Any]]:
+    streams = list(_ytdlp_audio_streams(context))
+    originals = original_audio_identities(streams)
+    best = None
+    best_key = None
+    for fmt in streams:
+        rank = catalog_audio_rank(fmt, originals)
+        url = fmt.get("url")
+        if rank < 0 or (originals and rank == 0) or not isinstance(url, str) or not url.strip():
+            continue
+        direct = is_direct_audio_format(fmt)
+        abr = fmt.get("abr")
+        budget, closeness = False, float("-inf")
+        if isinstance(abr, (float, int)):
+            budget = audio_quality is None or abr <= audio_quality
+            closeness = abr if budget else -abr
+        key = (rank, direct, _audio_preference(fmt), budget, closeness, fmt.get("ext") == "m4a")
+        if best_key is None or key > best_key:
+            best, best_key = fmt, key
+    if best is not None:
+        yield best
+    else:
+        audio_lock_reason(None, streams)
+
+
+def ytdlp_audio_decision(
+    info: dict[str, Any], *, selected: dict[str, Any] | None = None, audio_quality: int | None = None,
+) -> str | None:
+    streams = list(_ytdlp_audio_streams(info))
+    if selected is None:
+        selected = next(iter(select_ytdlp_audio(info, audio_quality=audio_quality)), None)
+    elif selected is info and streams:
+        # yt-dlp overlays the selected format on video-level metadata; read proof from the format itself.
+        selected = next((fmt for fmt in streams if fmt.get("format_id") == info.get("format_id")
+                         and fmt.get("url") == info.get("url")), None)
+    return audio_lock_reason(selected, streams)

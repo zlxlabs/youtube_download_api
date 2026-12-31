@@ -124,21 +124,30 @@ async def test_refresh_preserves_historical_content(test_db, file_service, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_active_automatic_audio_remains_reusable(test_db, test_settings, file_service, tmp_path):
+@pytest.mark.parametrize("reason, reusable", [
+    (None, False), ("unknown", False), ("original_audio_locked", True), ("single_audio_stream", True),
+])
+async def test_active_automatic_audio_remains_reusable(test_db, test_settings, file_service, tmp_path, reason, reusable):
     video_id = "dQw4w9WgXcQ"
     await test_db.get_or_create_video_resource(video_id)
     path = tmp_path / "old.m4a"
     path.write_bytes(b"audio")
-    record = await file_service.create_file_record(video_id, FileType.AUDIO, path, quality="128")
-    assert record.upload_source == "auto" and record.decision_reason is None
-    assert file_service.is_reusable_file(record) is True
+    record = await file_service.create_file_record(
+        video_id, FileType.AUDIO, path, quality="128", audio_decision_reason=reason,
+    )
+    assert record.upload_source == "auto" and record.decision_reason == reason
+    assert file_service.is_reusable_file(record) is reusable
     response = await TaskService(test_db, test_settings, file_service).create_task(CreateTaskRequest(
         video_url=f"https://www.youtube.com/watch?v={video_id}", include_transcript=False,
     ))
-    audio = response.model_dump(mode="json")["files"]["audio"]
-    assert response.cache_hit and record.id in audio["url"]
-    assert audio["bitrate"] == 128
-    assert {"is_auto", "audio_language", "decision_reason"}.isdisjoint(audio)
+    assert response.cache_hit is reusable
+    if reusable:
+        audio = response.model_dump(mode="json")["files"]["audio"]
+        assert record.id in audio["url"]
+        assert audio["bitrate"] == 128 and audio["decision_reason"] == reason
+        assert {"is_auto", "audio_language"}.isdisjoint(audio)
+    else:
+        assert response.files is None
 
 
 @pytest.mark.asyncio

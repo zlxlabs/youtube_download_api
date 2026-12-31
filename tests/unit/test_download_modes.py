@@ -174,6 +174,7 @@ class TestResourceCaching:
 
         audio_record = FileRecord(
             id="audio-file-001",
+            decision_reason="single_audio_stream",
             video_id=video_id,
             file_type=FileType.AUDIO,
             filename="test-audio.m4a",
@@ -298,6 +299,7 @@ class TestResourceCaching:
 
         audio_record = FileRecord(
             id="audio-only-001",
+            decision_reason="single_audio_stream",
             video_id=video_id,
             file_type=FileType.AUDIO,
             filename="audioonly.m4a",
@@ -342,6 +344,7 @@ class TestResourceCaching:
         # Create file record WITHOUT actual file on disk
         audio_record = FileRecord(
             id="stale-audio-001",
+            decision_reason="original_audio_locked",
             video_id=video_id,
             file_type=FileType.AUDIO,
             filename="nonexistent.m4a",
@@ -616,6 +619,7 @@ class TestWorkerExecutionModes:
 
         audio_record = FileRecord(
             id="existing-audio-001",
+            decision_reason="original_audio_locked",
             video_id=video_id,
             file_type=FileType.AUDIO,
             filename="existing-audio.m4a",

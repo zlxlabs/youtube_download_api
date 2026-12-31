@@ -98,7 +98,9 @@ async def test_http_create_status_reflects_new_persisted_row(stack, tmp_path):
 
     audio = tmp_path / "audio.m4a"
     audio.write_bytes(b"audio fixture")
-    await tasks.file_service.create_file_record("video000001", FileType.AUDIO, audio, quality="128")
+    await tasks.file_service.create_file_record(
+        "video000001", FileType.AUDIO, audio, quality="128", audio_decision_reason="single_audio_stream",
+    )
     cached = await client.post("/api/v1/tasks", json=body)
     callback_url = "https://receiver.example/webhook"
     cached_callback = await client.post("/api/v1/tasks", json={**body, "callback_url": callback_url})

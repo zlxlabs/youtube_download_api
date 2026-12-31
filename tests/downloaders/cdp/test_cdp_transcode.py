@@ -193,8 +193,8 @@ async def test_download_audio_converts_webm(audio_downloader, tmp_path):
             )
 
             # 验证：返回 m4a 文件
-            assert result == m4a_file
-            assert result.suffix == ".m4a"
+            assert result[0] == m4a_file
+            assert result[0].suffix == ".m4a"
 
             # 验证：调用了转码
             mock_transcode.assert_called_once()

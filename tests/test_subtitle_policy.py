@@ -1,14 +1,164 @@
 import inspect
+import json
+from pathlib import Path
 
 import pytest
 
 from src.config import Settings
 
 from src.services.subtitle_policy import (
-    SubtitleTrack, admit_subtitle, choose_subtitle, infer_script_language,
-    language_family, ytdlp_audio_language, ytdlp_subtitle_tracks,
+    SubtitleTrack, admit_subtitle, audio_lock_reason, audio_track_identity, choose_subtitle,
+    infer_script_language, language_family, original_audio_rank, select_ytdlp_audio,
+    catalog_audio_rank, original_audio_identities, ytdlp_audio_decision, ytdlp_audio_language,
+    ytdlp_subtitle_tracks,
 )
 from src.utils.logger import logger
+
+
+@pytest.mark.parametrize("stream, expected", [
+    ({"url": "https://example.test/?ACONT=ORIGINAL&LANG=zh"}, 1),
+    ({"url": "https://example.test/?XTAGS=ACONT%3DOriginal%3ALANG%3Dzh-Hans"}, 1),
+    ({"url": "https://example.test/?acont=original&xtags=acont=dubbed-auto"}, -1),
+    ({"audioTrack": [], "audio_track": {"audioIsDefault": True}}, 1),
+    ({"audioTrack": {"id": "zh.4"}}, 1),
+    ({"url": "https://example.test/dubbed-auto", "audioTrack": {"id": "zh.4"}}, -1),
+    ({"original": True, "audioTrackType": "DUBBED"}, -1),
+    ({"audio_track": {"isOriginal": True, "isDubbed": True}}, -1),
+    ({"language_preference": 10, "format_note": "English Dubbed"}, -1),
+    ({"audioTrack": "not a mapping", "language_preference": 0}, 0),
+    ({"audioTrack": "not a mapping"}, 0),
+])
+def test_original_audio_evidence(stream, expected):
+    assert original_audio_rank(stream) == expected
+
+
+def test_audio_identity_ignores_encoding_and_normalizes_language():
+    assert audio_track_identity({"audioTrack": {"id": "ZH.4", "displayName": "Chinese"}}) == "zh.4"
+    assert audio_track_identity({"audio_track": {"displayName": "CHINESE"}}) == "chinese"
+    tagged = {"url": "https://example.test/?xtags=lang=CMN:acont=original:drc=1"}
+    top_level = {"url": "https://example.test/?LANG=zh-Hans&ACONT=Original&itag=140"}
+    assert audio_track_identity(tagged) == audio_track_identity(top_level) == ("zh", "original")
+    assert audio_track_identity({"audio_track": {"languageCode": "en-US"}}) == ("en", None)
+
+
+def test_multiple_bitrates_and_drc_are_one_unlabeled_audio_track():
+    formats = json.loads((Path(__file__).parent / "fixtures/youtube_single_track_audio_formats.json").read_text())
+    assert len(formats) == 5
+    assert {audio_track_identity(stream) for stream in formats} == {None}
+    assert audio_lock_reason(formats[1], formats) == "single_audio_stream"
+    assert ytdlp_audio_decision({"formats": formats}, audio_quality=128) == "single_audio_stream"
+    processed = {**formats[1], "formats": formats, "language_preference": 10}
+    assert ytdlp_audio_decision(processed, selected=processed) == "single_audio_stream"
+
+
+@pytest.mark.parametrize("other", [
+    {"audioTrack": {"id": "zh.4"}, "signatureCipher": "no-url"},
+    {"audio_track": {"id": "en.other"}},
+    {"language": "ja"},
+    {"audioTrack": {"id": "en.secondary", "isDubbed": True}},
+])
+def test_unmarked_selection_with_other_audio_is_unverified(monkeypatch, other):
+    selected = {"audioTrack": {"id": "en.secondary"}}
+    log = []
+    monkeypatch.setattr(logger, "info", log.append)
+    assert audio_lock_reason(selected, [selected, other]) is None
+    assert audio_lock_reason(selected, []) is None
+    assert all("AUDIO-LOCK-UNVERIFIED" in message for message in log)
+    assert len(log) == 2
+
+
+def test_language_preference_does_not_prove_original_audio():
+    preferred = {"language": "en", "language_preference": 10}
+    assert original_audio_rank(preferred) == 0
+    assert audio_lock_reason(preferred, [preferred, {"language": "zh"}]) is None
+
+
+@pytest.mark.parametrize("first, second", [
+    ({"itag": 140}, {"itag": "140"}),
+    ({}, {}),
+    ({"format_id": "140-0", "itag": 140}, {"format_id": "251-1-drc"}),
+    ({"language": "en"}, {"itag": 140}),
+])
+def test_ambiguous_audio_catalog_does_not_prove_single_track(first, second):
+    assert audio_lock_reason(first, [first, second]) is None
+
+
+def test_unlabeled_encoding_slots_distinguish_manifest_and_drc():
+    direct = {"url": "https://example.test/audio?itag=140"}
+    manifest = {"itag": 140, "url": "https://example.test/track.mpd", "protocol": "https"}
+    drc = {"itag": 140, "url": "https://example.test/audio?xtags=drc%3D1"}
+    assert audio_lock_reason(direct, [direct, manifest, drc]) == "single_audio_stream"
+    assert audio_lock_reason({"itag": 251}, [direct, manifest, drc]) is None
+
+
+@pytest.mark.parametrize("selected, listed, expected", [
+    ({"language": "en"}, {"language": "zh"}, None),
+    ({"language": "en-US"}, {"language": "en"}, "single_audio_stream"),
+    ({"itag": 140}, {"itag": 251}, None),
+    ({"itag": 140, "url": "https://example.test/audio"},
+     {"itag": 251, "url": "https://example.test/audio"}, "single_audio_stream"),
+    ({}, {}, "single_audio_stream"),
+])
+def test_single_row_proof_requires_compatible_selection(selected, listed, expected):
+    assert audio_lock_reason(selected, [listed]) == expected
+
+
+@pytest.mark.parametrize("original_track", [{"id": "zh.main", "isOriginal": True}, {"isOriginal": True}])
+def test_ytdlp_refuses_alternate_when_original_is_unavailable(monkeypatch, original_track):
+    codec = {"vcodec": "none", "acodec": "opus"}
+    original = codec | {"audioTrack": original_track, "signatureCipher": "opaque"}
+    alternate = codec | {"url": "https://example.test/alternate", "language_preference": 10}
+    messages = []
+    monkeypatch.setattr(logger, "info", messages.append)
+    assert list(select_ytdlp_audio({"formats": [original, alternate]}, audio_quality=128)) == []
+    assert len(messages) == 1 and "AUDIO-LOCK-UNVERIFIED" in messages[0]
+
+
+@pytest.mark.parametrize("original_track, alternate_track", [
+    ({"isOriginal": True, "language": "zh"}, {"language": "zh"}),
+    ({"displayName": "Chinese", "isOriginal": True}, {"displayName": "Chinese"}),
+])
+def test_original_proof_never_follows_language_or_display_name(original_track, alternate_track, monkeypatch):
+    codec = {"vcodec": "none", "acodec": "opus"}
+    original = codec | {"audioTrack": original_track, "signatureCipher": "opaque"}
+    alternate = codec | {"audioTrack": alternate_track, "url": "https://example.test/alternate"}
+    originals = original_audio_identities([original, alternate])
+    assert originals == {None}
+    assert catalog_audio_rank(alternate, originals) == 0
+    messages = []
+    monkeypatch.setattr(logger, "info", messages.append)
+    assert list(select_ytdlp_audio({"formats": [original, alternate]}, audio_quality=128)) == []
+    assert audio_lock_reason(alternate, [original, alternate]) is None
+    assert len(messages) == 2 and all("AUDIO-LOCK-UNVERIFIED" in message for message in messages)
+
+
+def test_original_proof_follows_an_explicit_shared_track_id():
+    codec = {"vcodec": "none", "acodec": "opus"}
+    original = codec | {"audioTrack": {"id": "ZH.Main", "isOriginal": True}, "signatureCipher": "opaque"}
+    direct = codec | {"audio_track": {"id": "zh.main"}, "url": "https://example.test/direct"}
+    other = codec | {"audioTrack": {"id": "zh.descriptive"}, "url": "https://example.test/other"}
+    assert original_audio_identities([original, direct]) == {"zh.main"}
+    assert catalog_audio_rank(direct, {"zh.main"}) == 1
+    assert list(select_ytdlp_audio({"formats": [original, direct, other]}, audio_quality=128)) == [direct]
+    assert audio_lock_reason(direct, [original, direct, other]) == "original_audio_locked"
+
+
+@pytest.mark.parametrize("marker, protocol", [
+    ("track.mpd", "https"), ("track.M3U8", "https"), ("manifest/audio", "https"),
+    ("track", "m3u8_native"), ("track", "https+http_dash_segments"),
+])
+def test_ytdlp_prefers_direct_encoding_of_the_same_original_track(marker, protocol):
+    track = {"audioTrack": {"id": "zh.main"}, "vcodec": "none", "acodec": "opus", "ext": "webm"}
+    direct = track | {"url": "https://example.test/audio", "protocol": "https", "abr": 48}
+    manifest = track | {"url": f"https://example.test/{marker}", "protocol": protocol,
+                        "abr": 128, "audioIsDefault": True, "language_preference": 10}
+    alternate = track | {"url": "https://example.test/alternate", "audioTrack": {"id": "en.main"}, "abr": 128}
+    streams = [manifest, alternate, direct]
+    assert original_audio_rank(direct) == 0
+    assert list(select_ytdlp_audio({"formats": streams}, audio_quality=128)) == [direct]
+    assert audio_lock_reason(direct, streams) == "original_audio_locked"
+    assert audio_lock_reason(direct | {"isDubbed": True}, streams) is None
+    assert audio_lock_reason(alternate, streams) is None
 
 
 @pytest.mark.parametrize(("audio", "title", "manual", "auto", "expected"), [

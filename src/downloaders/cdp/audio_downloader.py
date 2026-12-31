@@ -12,6 +12,7 @@ import asyncio
 import random
 import re
 import uuid
+from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, TypeVar
 from urllib.parse import parse_qs, urlparse
@@ -29,7 +30,9 @@ from src.downloaders.cdp.models import AudioInfo, ExtractedInfo
 from src.downloaders.cdp.range_chunk import merged_size_matches, write_range_chunk
 from src.downloaders.cdp.subtitle_fetcher import fetch_subtitle
 from src.downloaders.exceptions import DownloaderError
-from src.services.subtitle_policy import SubtitleTrack, ytdlp_audio_language, ytdlp_subtitle_tracks
+from src.services.subtitle_policy import (
+    SubtitleTrack, select_ytdlp_audio, ytdlp_audio_decision, ytdlp_audio_language, ytdlp_subtitle_tracks,
+)
 from src.services.transcode_service import TranscodeService, TranscodeError
 from src.utils.helpers import sanitize_filename
 from src.utils.logger import logger
@@ -446,9 +449,7 @@ class AudioDownloader:
 
         ydl_opts = {
             "cookiefile": str(cookie_file),
-            # 排除 DASH 格式，优先选择直接可下载的音频文件
-            # 格式优先级：m4a > webm，排除需要清单文件的格式
-            "format": "bestaudio[protocol!^=http_dash_segments][protocol!=m3u8]/bestaudio",
+            "format": partial(select_ytdlp_audio, audio_quality=self.settings.audio_quality),
             "quiet": True,
             "no_warnings": False,
             "logger": YtDlpLogger(),
@@ -517,6 +518,7 @@ class AudioDownloader:
                 title=info.get("title", f"youtube_{video_id}"),
                 filesize=info.get("filesize"),  # 不把 filesize_approx 当作精确长度
                 ext=ext or "m4a",
+                audio_decision_reason=ytdlp_audio_decision(info, selected=info),
             )
 
             logger.info(
@@ -614,7 +616,7 @@ class AudioDownloader:
 
         # 如果需要音频，设置格式选择
         if include_audio:
-            ydl_opts["format"] = "bestaudio[protocol!^=http_dash_segments][protocol!=m3u8]/bestaudio"
+            ydl_opts["format"] = partial(select_ytdlp_audio, audio_quality=self.settings.audio_quality)
         else:
             # 仅字幕模式：忽略格式错误（n challenge 失败不影响字幕获取）
             ydl_opts["ignore_no_formats_error"] = True
@@ -697,6 +699,7 @@ class AudioDownloader:
                         title=title,
                         filesize=info.get("filesize"),
                         ext=ext,
+                        audio_decision_reason=ytdlp_audio_decision(info, selected=info),
                     )
                     logger.info(
                         f"[{self.downloader_name}] Extracted audio: "
@@ -747,7 +750,7 @@ class AudioDownloader:
         output_dir: Path,
         headers: Dict[str, str],
         cookies: Optional[List[Dict[str, Any]]] = None,
-    ) -> Path:
+    ) -> tuple[Path, str | None]:
         """
         下载音频（三层降级，使用真实 Headers）。
 
@@ -773,7 +776,7 @@ class AudioDownloader:
                 结构），用于 403 阶段级重试；None 或空列表时零行为变化
 
         Returns:
-            Path: 音频文件路径
+            (path, audio_decision_reason): Downloaded artifact and its track evidence.
 
         Raises:
             DownloaderError: 下载失败
@@ -820,7 +823,7 @@ class AudioDownloader:
                     )
                     # 转码为 m4a（如果需要）
                     final_path = await self._convert_to_m4a_if_needed(target_path, output_dir)
-                    return final_path
+                    return final_path, audio_info.audio_decision_reason
             except DownloaderError as e:
                 if e.error_code == ErrorCode.CDP_DOWNLOAD_403:
                     # 分片下载 403：不直接放弃，先尝试一次阶段级 cookie 重试
@@ -851,7 +854,7 @@ class AudioDownloader:
                             f"(multipart, cookie retry): {target_path}"
                         )
                         final_path = await self._convert_to_m4a_if_needed(target_path, output_dir)
-                        return final_path
+                        return final_path, audio_info.audio_decision_reason
                     logger.warning(
                         f"[{self.downloader_name}] Multipart cookie retry not applicable or failed, "
                         "falling back to single-thread (403 may be Range-specific)"
@@ -882,7 +885,7 @@ class AudioDownloader:
                     logger.info(f"[{self.downloader_name}] Downloaded via curl_cffi: {target_path}")
                     # 转码为 m4a（如果需要）
                     final_path = await self._convert_to_m4a_if_needed(target_path, output_dir)
-                    return final_path
+                    return final_path, audio_info.audio_decision_reason
             except DownloaderError as e:
                 if e.error_code == ErrorCode.CDP_DOWNLOAD_403:
                     errors.append(f"curl_cffi: {e.message}")
@@ -911,7 +914,7 @@ class AudioDownloader:
                             f"(single-thread, cookie retry): {target_path}"
                         )
                         final_path = await self._convert_to_m4a_if_needed(target_path, output_dir)
-                        return final_path
+                        return final_path, audio_info.audio_decision_reason
                     logger.warning(
                         f"[{self.downloader_name}] Single-thread cookie retry not applicable or failed, "
                         "trying alternative CDN nodes"
@@ -944,7 +947,7 @@ class AudioDownloader:
                             f"[{self.downloader_name}] Downloaded via alternative CDN node: {alt_host}"
                         )
                         final_path = await self._convert_to_m4a_if_needed(target_path, output_dir)
-                        return final_path
+                        return final_path, audio_info.audio_decision_reason
                 except DownloaderError as e:
                     errors.append(f"cdn_fallback({alt_host}): {e.message}")
                     logger.warning(
@@ -962,17 +965,18 @@ class AudioDownloader:
             # 获取 cookie 文件路径
             cookie_file = self.settings.data_dir / "tmp" / f"{task_id}.cookies.txt"
 
-            ytdlp_path = await self._download_with_ytdlp(
+            downloaded = await self._download_with_ytdlp(
                 video_url=f"https://www.youtube.com/watch?v={video_id}",
                 cookie_file=cookie_file,
                 output_dir=output_dir,
                 expected_filename=filename,
             )
-            if ytdlp_path and ytdlp_path.exists():
-                logger.info(f"[{self.downloader_name}] Downloaded via yt-dlp: {ytdlp_path}")
-                # 转码为 m4a（如果需要）
-                final_path = await self._convert_to_m4a_if_needed(ytdlp_path, output_dir)
-                return final_path
+            if downloaded is not None:
+                ytdlp_path, reason = downloaded
+                if ytdlp_path.exists():
+                    logger.info(f"[{self.downloader_name}] Downloaded via yt-dlp: {ytdlp_path}")
+                    final_path = await self._convert_to_m4a_if_needed(ytdlp_path, output_dir)
+                    return final_path, reason
         except Exception as e:
             errors.append(f"ytdlp: {str(e)}")
             logger.error(f"[{self.downloader_name}] yt-dlp download failed: {e}")
@@ -1612,7 +1616,7 @@ class AudioDownloader:
         cookie_file: Path,
         output_dir: Path,
         expected_filename: str,
-    ) -> Optional[Path]:
+    ) -> tuple[Path, str | None] | None:
         """
         yt-dlp 直接下载（兜底方案）。
 
@@ -1625,7 +1629,7 @@ class AudioDownloader:
             expected_filename: 预期文件名
 
         Returns:
-            Path: 下载的文件路径，失败返回 None
+            (path, audio_decision_reason), or None on failure.
         """
         if not YTDLP_AVAILABLE:
             logger.error(f"[{self.downloader_name}] yt-dlp not available")
@@ -1633,12 +1637,12 @@ class AudioDownloader:
 
         logger.info(f"[{self.downloader_name}] Downloading with yt-dlp")
 
-        # 构造输出模板（使用原始文件名）
-        outtmpl = str(output_dir / expected_filename.replace(".webm", ".%(ext)s").replace(".m4a", ".%(ext)s"))
+        # Keep re-extracted audio separate from the original direct-download target.
+        outtmpl = str(output_dir / f"{Path(expected_filename).stem}_ytdlp_%(format_id)s.%(ext)s")
 
         ydl_opts = {
             "cookiefile": str(cookie_file),
-            "format": "bestaudio",
+            "format": partial(select_ytdlp_audio, audio_quality=self.settings.audio_quality),
             "quiet": True,
             "no_warnings": False,
             "logger": YtDlpLogger(),
@@ -1653,7 +1657,7 @@ class AudioDownloader:
             logger.error(f"[{self.downloader_name}] yt-dlp download failed: {e}")
             return None
 
-    def _ytdlp_download_sync(self, video_url: str, ydl_opts: dict) -> Optional[Path]:
+    def _ytdlp_download_sync(self, video_url: str, ydl_opts: dict) -> tuple[Path, str | None] | None:
         """在同步上下文中执行 yt-dlp 下载（用于线程池）。"""
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -1661,7 +1665,7 @@ class AudioDownloader:
                 if not info:
                     return None
                 downloaded_file = Path(ydl.prepare_filename(info))
-                return downloaded_file
+                return downloaded_file, ytdlp_audio_decision(info, selected=info)
         except Exception as e:
             logger.error(f"[{self.downloader_name}] yt-dlp sync download error: {e}")
             return None

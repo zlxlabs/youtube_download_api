@@ -317,9 +317,10 @@ class CDPDownloader(BaseDownloader):
 
                 # 9. 下载音频（如果需要）
                 audio_path = None
+                audio_decision_reason = None
                 if include_audio:
                     if extracted_info.audio_info:
-                        audio_path = await self._audio_downloader.download_audio(
+                        audio_path, audio_decision_reason = await self._audio_downloader.download_audio(
                             audio_info=extracted_info.audio_info,
                             video_id=video_id,
                             task_id=task_id,
@@ -375,6 +376,7 @@ class CDPDownloader(BaseDownloader):
                     downloader=self.name,
                     video_metadata=metadata,
                     audio_path=audio_path,
+                    audio_decision_reason=audio_decision_reason,
                     transcript_path=transcript_path,
                     has_transcript=has_transcript,
                     subtitle_provenance=provenance,

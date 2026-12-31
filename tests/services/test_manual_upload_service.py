@@ -11,6 +11,7 @@ from src.config import Settings
 from src.db.database import Database
 from src.db.models import FileType, VideoInfo
 from src.services.file_service import FileService
+from src.services.files_view import build_files_response
 from src.services.manual_upload_service import AudioAlreadyExistsError, ManualUploadError, ManualUploadService
 from src.services.transcode_service import TranscodeError, TranscodeService
 
@@ -217,7 +218,13 @@ async def test_manual_upload_metadata_cached_on_failure(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_manual_upload_quality_audio_returns_409(tmp_path: Path):
+@pytest.mark.parametrize("source_kind, reason", [
+    ("auto", None),
+    ("auto", "original_audio_locked"),
+    ("auto", "single_audio_stream"),
+    ("manual", None),
+])
+async def test_manual_upload_quality_audio_returns_409(tmp_path: Path, source_kind, reason):
     settings = Settings(api_key="test", wecom_webhook_url="", data_dir=tmp_path,
         manual_upload_enabled=True, manual_upload_allowed_video_formats=".mp4",
         manual_upload_allowed_audio_formats=".m4a")
@@ -227,15 +234,45 @@ async def test_manual_upload_quality_audio_returns_409(tmp_path: Path):
     files = FileService(db, settings)
     source = tmp_path / "prior.m4a"
     source.write_bytes(b"prior")
-    await files.create_file_record("video000123", FileType.AUDIO, source, quality="128")
-    service = ManualUploadService(db, files, DummyTranscodeService(), MagicMock(), settings)
-    upload = UploadFile(filename="next.mp4", file=io.BytesIO(b"new"))
-    upload.size = 3
-    with pytest.raises(AudioAlreadyExistsError):
-        await service.handle_upload("https://www.youtube.com/watch?v=video000123", upload)
-    rows = [row for row in await db.get_files_by_video("video000123") if row.file_type == FileType.AUDIO]
-    assert len(rows) == 1 and rows[0].quality == "128"
-    await db.disconnect()
+    original = await files.create_file_record(
+        "video000123", FileType.AUDIO, source, quality="128", upload_source=source_kind,
+        audio_decision_reason=reason,
+    )
+    manager = MagicMock(get_metadata=AsyncMock(return_value={}))
+    service = ManualUploadService(db, files, DummyTranscodeService(), manager, settings)
+    replace = source_kind == "auto" and reason is None
+    url = "https://www.youtube.com/watch?v=video000123"
+    try:
+        status = await service.get_video_status(original.video_id)
+        assert status["has_audio"] is True
+        assert status["can_upload_audio"] is replace
+        upload = UploadFile(filename="next.mp4", file=io.BytesIO(b"new"), size=3)
+        if not replace:
+            with pytest.raises(AudioAlreadyExistsError):
+                await service.handle_upload(url, upload)
+        else:
+            result = await service.handle_upload(url, upload)
+            manual = await db.get_file_by_video(original.video_id, FileType.AUDIO)
+            assert manual.id == result["audio_file"].id != original.id
+            assert manual.upload_source == "manual" and files.is_reusable_file(manual)
+            assert (settings.data_dir / manual.filepath).read_bytes() == b"new"
+            assert (await service.get_video_status(original.video_id))["can_upload_audio"] is False
+            with pytest.raises(AudioAlreadyExistsError):
+                await service.handle_upload(url, UploadFile(filename="again.mp4", file=io.BytesIO(b"new"), size=3))
+        archived, path = await files.get_file(original.id)
+        assert (archived.id, archived.quality, archived.filepath) == (original.id, "128", original.filepath)
+        assert archived.is_superseded is replace
+        assert path.read_bytes() == b"prior"
+        def file_url(record):
+            return f"/api/v1/files/{record.id}"
+        for record in ([archived, manual] if replace else [archived]):
+            response = build_files_response(record, None, audio_url=file_url, transcript_url=file_url).model_dump()
+            assert response["audio"]["url"] == file_url(record)
+            assert response["audio"]["bitrate"] == 128
+        rows = [row for row in await db.get_files_by_video(original.video_id) if row.file_type == FileType.AUDIO]
+        assert len(rows) == (2 if replace else 1)
+    finally:
+        await db.disconnect()
 
 
 @pytest.mark.asyncio

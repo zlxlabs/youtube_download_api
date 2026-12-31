@@ -1,18 +1,23 @@
 """Regression tests for yt-dlp defaults and selective circuit-breaker accounting."""
 
+import json
+from copy import deepcopy
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import yt_dlp
 
 from src.config import Settings
 from src.core.downloader import YtDlpLogger
-from src.db.models import ErrorCode
+from src.core.worker import DownloadWorker
+from src.db.models import ErrorCode, Task, TaskStatus
 from src.downloaders.cdp.audio_downloader import AudioDownloader
 from src.downloaders.cdp.downloader import CDPDownloader
 from src.downloaders.circuit_breaker import CircuitBreaker, CircuitState
 from src.downloaders.exceptions import AllDownloadersFailed, DownloaderError
 from src.downloaders.manager import DownloaderManager
+from src.downloaders.ytdlp_downloader import YtdlpDownloader
 
 
 class _CDPDownloaderStub:
@@ -68,6 +73,59 @@ async def test_audio_extraction_options_use_yt_dlp_defaults_and_log_warnings(mon
         opts["logger"].warning("n challenge solving failed")
     warning.assert_called_once()
     assert result.itag == 140
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case, expected, format_id", [
+    ("bitrate", "single_audio_stream", "140"),
+    ("original", "original_audio_locked", "251"),
+    ("preference", None, "139"),
+])
+async def test_ytdlp_actual_format_callback_and_second_task_cache(
+    monkeypatch, test_db, test_settings, file_service, case, expected, format_id,
+):
+    rows = json.loads((Path(__file__).parents[1] / "fixtures/youtube_single_track_audio_formats.json").read_text())
+    if case == "bitrate":
+        rows = rows[1:] + rows[:1]
+    elif case == "original":
+        rows = [rows[1] | {"url": rows[1]["url"] + "&xtags=acont=dubbed-auto:lang=en", "language_preference": 10},
+                rows[-1] | {"audioTrack": {"isOriginal": True}, "language": "zh"}]
+    else:
+        rows = [rows[0] | {"language_preference": 10, "language": "en"},
+                rows[1] | {"language_preference": 0, "language": "zh"}]
+    test_settings.dry_run = False
+    test_settings.audio_quality = 128
+    ytdlp = YtdlpDownloader(test_settings)
+    fetched = []
+
+    class OfflineYoutubeDL(yt_dlp.YoutubeDL):
+        def extract_info(self, url, download=True):
+            return self.process_video_result(
+                {"id": "video000001", "title": "Fixture", "formats": deepcopy(rows)}, download=download,
+            )
+
+        def process_info(self, info):
+            fetched.append((info["format_id"], info["url"]))
+            Path(self.prepare_filename(info)).write_bytes(info["url"].encode())
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", OfflineYoutubeDL)
+    manager = MagicMock(download_with_fallback=AsyncMock(wraps=ytdlp.download_resources))
+    worker = DownloadWorker(test_db, test_settings, MagicMock(), file_service, MagicMock(),
+                            MagicMock(), downloader_manager=manager)
+    tasks = [Task(id=str(i), video_id="video000001", video_url="https://example.test/video", status=TaskStatus.PENDING,
+                  include_audio=True, include_transcript=False) for i in range(2)]
+    first, second = [await worker._execute_task(task) for task in tasks]
+    active = await test_db.get_file(first["audio_file_id"])
+    assert active.decision_reason == expected
+    assert second["reused_audio"] is (expected is not None)
+    assert (second["audio_file_id"] == active.id) is (expected is not None)
+    assert active.is_superseded is (expected is None)
+    active_second = await test_db.get_file(second["audio_file_id"])
+    assert active_second.decision_reason == expected and not active_second.is_superseded
+    selected_url = next(row["url"] for row in rows if row["format_id"] == format_id)
+    assert fetched == [(format_id, selected_url)] * (1 if expected is not None else 2)
+    assert (file_service.data_dir / active.filepath).read_bytes() == selected_url.encode()
+    assert (file_service.data_dir / active_second.filepath).read_bytes() == selected_url.encode()
 
 
 @pytest.mark.asyncio
