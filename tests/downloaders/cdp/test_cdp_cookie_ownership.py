@@ -152,6 +152,8 @@ async def test_cdp_never_fetches_retranslated_captions(
     result = await cdp.download_resources("https://example.test/video", "video", tmp_path, include_audio=False)
     assert result.video_metadata.audio_language == "cmn"
     assert result.has_transcript is manual
+    # A non-empty catalog refused by policy is not an empty catalog.
+    assert result.transcript_rejected_by_policy is (not manual)
     if manual:
         assert download_subtitle.await_args.kwargs["subtitle"].url == caption
         assert result.subtitle_provenance.language == "zh-Hans"

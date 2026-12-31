@@ -885,12 +885,16 @@ class DownloadWorker:
                 )
 
                 # 仅在本次真正探测字幕时写入三态；纯音频/未探测不得覆写。
-                # A catalog refused by policy is not evidence that the video lacks captions.
+                # A catalog refused by policy is not evidence that the video lacks captions,
+                # and must clear a previously stored False back to unknown.
                 await self._update_video_resource(
                     task.video_id,
                     video_info,
                     None if first_result.transcript_rejected_by_policy else first_result.has_transcript
                     if need_transcript else None,
+                    clear_has_native_transcript=(
+                        need_transcript and first_result.transcript_rejected_by_policy is True
+                    ),
                 )
 
                 # Process audio file
@@ -989,6 +993,7 @@ class DownloadWorker:
                         has_native_transcript=(
                             None if first_result.transcript_rejected_by_policy else first_result.has_transcript
                         ),
+                        clear_has_native_transcript=first_result.transcript_rejected_by_policy is True,
                     )
 
                     logger.info(
@@ -1009,6 +1014,8 @@ class DownloadWorker:
         video_id: str,
         video_info: VideoInfo,
         has_native_transcript: Optional[bool],
+        *,
+        clear_has_native_transcript: bool = False,
     ) -> None:
         """
         Update video resource with metadata.
@@ -1017,11 +1024,13 @@ class DownloadWorker:
             video_id: YouTube video ID.
             video_info: Video metadata.
             has_native_transcript: Whether video has native subtitles.
+            clear_has_native_transcript: Write NULL over a stale absence flag.
         """
         await self.db.update_video_resource(
             video_id=video_id,
             video_info=video_info,
             has_native_transcript=has_native_transcript,
+            clear_has_native_transcript=clear_has_native_transcript,
         )
         logger.debug(f"Updated video resource: {video_id}")
 

@@ -378,6 +378,7 @@ class CDPDownloader(BaseDownloader):
                     transcript_path=transcript_path,
                     has_transcript=has_transcript,
                     subtitle_provenance=provenance,
+                    transcript_rejected_by_policy=transcript_rejected_by_policy,
                 )
 
                 # 记录成功日志

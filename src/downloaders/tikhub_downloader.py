@@ -394,16 +394,21 @@ class TikHubDownloader(BaseDownloader):
         for entry in video_data["captions"]:
             code = entry["language_code"]
             url = entry.get("base_url") or entry.get("baseUrl") or entry.get("url") or ""
-            # Unknown origin is not proof of a manual track: only explicit non-automatic
-            # evidence may yield is_auto=False.
+            # Three-state origin: proven automatic, proven manual, or unknown. Unknown is
+            # not evidence of either, so it must not be stored as is_auto=True.
             explicit_manual = (
                 entry.get("is_auto") is False or entry.get("isAuto") is False
                 or entry.get("is_auto_generated") is False
                 or str(entry.get("kind") or "").lower() == "manual"
             )
+            if is_automatic_track(code, entry, url):
+                origin: bool | None = True
+            elif explicit_manual:
+                origin = False
+            else:
+                origin = None
             tracks.append(SubtitleTrack(
-                code, url, is_auto=is_automatic_track(code, entry, url) or not explicit_manual,
-                is_translated=is_translated_track(entry, url),
+                code, url, is_auto=origin, is_translated=is_translated_track(entry, url),
             ))
         selection = admit_subtitle(
             tracks, audio_language=metadata.audio_language, title=metadata.title or "",

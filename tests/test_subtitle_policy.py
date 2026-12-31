@@ -108,6 +108,21 @@ def test_translated_format_is_never_admitted_even_when_language_matches():
     assert selected.ext == "vtt"
 
 
+def test_unknown_origin_is_not_recorded_as_automatic():
+    unknown = SubtitleTrack("en", is_auto=None)
+    automatic = SubtitleTrack("en", is_auto=True)
+    manual = SubtitleTrack("en", is_auto=False)
+    assert choose_subtitle([unknown], title="An English interview") is None
+    assert choose_subtitle([automatic], title="An English interview") is None
+    assert choose_subtitle([unknown], audio_language="en", policy="manual_only") is None
+    selected = choose_subtitle([automatic, unknown], audio_language="en")
+    assert selected is not None and selected[1].is_auto is None and selected[0] is unknown
+    selected = choose_subtitle([automatic, unknown, manual], audio_language="en")
+    assert selected is not None and selected[1].is_auto is False and selected[0] is manual
+    selected = choose_subtitle([automatic], audio_language="en")
+    assert selected is not None and selected[1].is_auto is True
+
+
 def test_manual_only_settings_and_rejection_log(monkeypatch):
     monkeypatch.setenv("SUBTITLE_POLICY", "manual_only")
     settings = Settings(api_key="test", _env_file=None)

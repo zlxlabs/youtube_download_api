@@ -1,8 +1,10 @@
 """Original-audio evidence and transcript admission for YouTube adapters.
 
 Contract (approved product decision):
-- With an independent ``audio_language``, ``original_only`` prefers a manual track over an
-  automatic one in the same language family; ``manual_only`` refuses every automatic track.
+- With an independent ``audio_language``, ``original_only`` ranks a proven manual track ahead
+  of unknown origin, then automatic, in the same language family. Unknown origin stays
+  ``is_auto=None`` and is never recorded as automatic. ``manual_only`` admits only proven
+  manual tracks.
 - Without an independent ``audio_language`` the title fallback (title only, never the
   description) admits only a track explicitly proven to be manual. Automatic tracks and
   tracks of unknown origin are never admitted on title evidence alone, and titles that mix
@@ -25,14 +27,14 @@ class SubtitleTrack:
     lang: str
     url: str = ""
     ext: str = "vtt"
-    is_auto: bool = False
+    is_auto: bool | None = False
     is_translated: bool = False
 
 
 @dataclass(frozen=True)
 class SubtitleProvenance:
     language: str
-    is_auto: bool
+    is_auto: bool | None
     audio_language: str | None
     decision_reason: str
 
@@ -126,9 +128,11 @@ def choose_subtitle(
     """Return the admitted original-language track with its evidence, or None.
 
     Title fallback applies only when ``audio_language`` has no valid language family. It is
-    an approved product contract that this fallback admits solely ``is_auto=False`` tracks:
-    automatic or unknown-origin tracks are rejected because a title's script does not prove
-    the audio language. Titles with mixed scripts or translation words are rejected.
+    an approved product contract that this fallback, and ``manual_only``, admit solely tracks
+    whose ``is_auto is False``. Automatic and unknown-origin tracks are rejected: a title's
+    script does not prove the audio language, and a missing marker is not proof of a manual
+    track. With an independent audio language, ``original_only`` ranks proven manual, then
+    unknown origin, then automatic, and persists unknown origin as NULL.
     """
     audio_family = language_family(audio_language)
     target = audio_family or infer_script_language(title)
@@ -146,12 +150,15 @@ def choose_subtitle(
         if any(language_family(code) != family for code in url_languages):
             continue
         listed_families.add(family)
-        if track.is_auto and (audio_family is None or policy == "manual_only"):
+        if track.is_auto is not False and (audio_family is None or policy == "manual_only"):
             continue
         candidates.append((track, language))
     if not candidates or len(listed_families) != 1:
         return None
-    track, language = min(candidates, key=lambda entry: entry[0].is_auto)
+    track, language = min(
+        candidates,
+        key=lambda entry: 0 if entry[0].is_auto is False else (1 if entry[0].is_auto is None else 2),
+    )
     reason = "audio_language_match" if audio_family else "script_language_match"
     return track, SubtitleProvenance(language, track.is_auto, audio_language if audio_family else None, reason)
 

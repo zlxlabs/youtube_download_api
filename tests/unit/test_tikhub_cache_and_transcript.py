@@ -482,8 +482,8 @@ class TestTranscriptTristateThroughWorker:
         (None, "original_only", {}, False, None),
         (None, "manual_only", {}, False, None),
         ("en", "manual_only", {}, False, None),
-        # Independent audio language under original_only may still use it, recorded as automatic.
-        ("en", "original_only", {}, True, True),
+        # Independent audio language under original_only keeps unknown origin as unknown.
+        ("en", "original_only", {}, True, None),
         # Explicit manual evidence is admitted everywhere.
         (None, "original_only", {"is_auto": False}, True, False),
         (None, "manual_only", {"isAuto": False}, True, False),
@@ -508,6 +508,41 @@ class TestTranscriptTristateThroughWorker:
         assert bool(stack.fake.subtitle_requests) is admitted
         if admitted:
             assert result.subtitle_provenance.is_auto is is_auto
+
+    @pytest.mark.parametrize(("flags", "stored"), [({}, None), ({"is_auto": True}, True), ({"is_auto": False}, False)])
+    async def test_caption_origin_is_stored_without_inventing_auto(self, stack, flags, stored):
+        await stack.manager._save_metadata_to_db(TEST_VIDEO_ID, {
+            "title": "This Fixture Video", "audio_language": "en", "live_broadcast_content": "none",
+        })
+        stack.fake.directory = {"captions": [{"language_code": "en", "language_name": "English", **flags}]}
+        worker = _make_worker(stack)
+        final = await _run_task(stack, worker, True, True, f"origin-{stored}")
+        assert final.status == TaskStatus.COMPLETED and final.transcript_file_id
+        assert (await _files_for(stack))["transcript"].is_auto is stored
+        transcript = (await worker.task_service.get_task(final.id)).model_dump(mode="json")["files"]["transcript"]
+        assert transcript["language"] == "en" and transcript["decision_reason"] == "audio_language_match"
+        if stored is None:
+            assert "is_auto" not in transcript
+        else:
+            assert transcript["is_auto"] is stored
+
+    async def test_policy_rejection_clears_stale_native_absence(self, stack):
+        await stack.manager._save_metadata_to_db(TEST_VIDEO_ID, {
+            "title": "普通话访谈", "audio_language": "zh-CN", "live_broadcast_content": "none",
+        })
+        await stack.db.execute(
+            "UPDATE video_resources SET has_native_transcript = 0 WHERE video_id = ?", (TEST_VIDEO_ID,),
+        )
+        before = await stack.db.get_video_resource(TEST_VIDEO_ID)
+        assert before is not None and before.has_native_transcript is False
+        stack.fake.directory = {"captions": [
+            {"language_code": "en-orig"},
+            {"language_code": "zh-Hans", "base_url": "https://example.test/?lang=en&TLaNg=zh-Hans"},
+        ]}
+        final = await _run_task(stack, _make_worker(stack), False, True, "clear-stale")
+        assert final.status == TaskStatus.COMPLETED and final.transcript_file_id is None
+        resource = await stack.db.get_video_resource(TEST_VIDEO_ID)
+        assert resource is not None and resource.has_native_transcript is None
 
 
 @pytest.mark.asyncio
