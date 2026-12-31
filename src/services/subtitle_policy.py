@@ -142,10 +142,10 @@ def original_audio_rank(stream: dict[str, Any], *, structured: bool = True) -> i
 
 
 def ytdlp_audio_language(info: dict[str, Any]) -> str | None:
-    evidence = []
+    evidence: list[tuple[int, str]] = []
     for fmt in info.get("formats") or []:
         language = fmt.get("language")
-        if fmt.get("acodec") not in (None, "none") and language_family(language):
+        if fmt.get("acodec") not in (None, "none") and isinstance(language, str) and language_family(language):
             rank = original_audio_rank(fmt, structured=False)
             if rank > 0:
                 evidence.append((rank, language))

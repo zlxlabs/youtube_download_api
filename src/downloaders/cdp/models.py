@@ -5,6 +5,7 @@ CDP 下载器专用数据模型。
 """
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.services.subtitle_policy import SubtitleTrack
