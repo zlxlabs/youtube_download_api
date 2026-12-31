@@ -66,7 +66,7 @@ class TikHubDownloader(BaseDownloader):
 
         # 每个 web_v2 能力独立计费，缓存亦独立；空字幕目录也是已确认的结果。
         cache_ttl_hours = settings.tikhub_cache_ttl_hours
-        self._api_cache: TTLCache[tuple[str, str], dict[str, Any] | str | tuple[str, str | None]] = TTLCache(
+        self._api_cache: TTLCache[tuple[str, str], dict[str, Any] | str | tuple[str, str, str | None]] = TTLCache(
             maxsize=100,
             ttl=cache_ttl_hours * 3600,
         )
@@ -138,8 +138,8 @@ class TikHubDownloader(BaseDownloader):
             audio_path = None
             audio_decision_reason = None
             if include_audio:
-                audio_url, audio_decision_reason = await self._select_audio_url(video_id)
-                audio_path = await self._download_audio_chunked(audio_url, output_dir, video_id)
+                audio_url, ext, audio_decision_reason = await self._select_audio_url(video_id)
+                audio_path = await self._download_audio_chunked(audio_url, output_dir, video_id, ext)
 
             # 4. 下载字幕（如果需要）。探测或转换失败时保持 None（未确认），
             # 不得让 worker 将失败作为「确认无字幕」写入 SQLite。
@@ -346,7 +346,7 @@ class TikHubDownloader(BaseDownloader):
         best = max(thumbnails, key=lambda t: t.get("width", 0) * t.get("height", 0))
         return best.get("url")
 
-    async def _select_audio_url(self, video_id: str) -> tuple[str, str | None]:
+    async def _select_audio_url(self, video_id: str) -> tuple[str, str, str | None]:
         key = (video_id, "audio")
         cached = self._api_cache.get(key)
         if isinstance(cached, tuple):
@@ -375,12 +375,13 @@ class TikHubDownloader(BaseDownloader):
                 continue
             rank = original_audio_rank(stream)
             if rank >= 0:
-                candidates.append(((rank, preferred_itag, mime == "audio/mp4"), url, stream))
+                ext = "webm" if mime == "audio/webm" else "m4a"
+                candidates.append(((rank, preferred_itag, ext == "m4a"), url, ext, stream))
         if not candidates:
             audio_lock_reason(None, all_audio_streams)
             raise TikHubError("No audio URL available")
-        _, url, selected = max(candidates, key=lambda candidate: candidate[0])
-        result = (url, audio_lock_reason(selected, all_audio_streams))
+        _, url, ext, selected = max(candidates, key=lambda candidate: candidate[0])
+        result = (url, ext, audio_lock_reason(selected, all_audio_streams))
         self._api_cache[key] = result
         return result
 
@@ -479,15 +480,15 @@ class TikHubDownloader(BaseDownloader):
         return int(total_part) if total_part.isdigit() else None
 
     async def _download_audio_chunked(
-        self, audio_url: str, output_dir: Path, video_id: str
+        self, audio_url: str, output_dir: Path, video_id: str, ext: str,
     ) -> Path:
         """
         分段下载音频文件（Range 请求）。
 
         通过小块 Range 请求绕过长连接下载过慢的问题。
         """
-        output_path = output_dir / f"{video_id}.m4a"
-        temp_path = output_dir / f"{video_id}.m4a.part"
+        output_path = output_dir / f"{video_id}.{ext}"
+        temp_path = output_dir / f"{video_id}.{ext}.part"
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         logger.info("[tikhub] Using chunked download method (range)")
@@ -607,7 +608,7 @@ class TikHubDownloader(BaseDownloader):
         except _FallbackToSimple:
             if temp_path.exists():
                 temp_path.unlink()
-            return await self._download_audio_simple(audio_url, output_dir, video_id)
+            return await self._download_audio_simple(audio_url, output_dir, video_id, ext)
 
         except httpx.ConnectError as e:
             self._log_url_ip_hint(audio_url)
@@ -638,14 +639,14 @@ class TikHubDownloader(BaseDownloader):
             ) from e
 
     async def _download_audio_simple(
-        self, audio_url: str, output_dir: Path, video_id: str
+        self, audio_url: str, output_dir: Path, video_id: str, ext: str,
     ) -> Path:
         """
         简单下载方式（非流式，一次性读取全部内容）。
 
         用于调试或作为流式下载的备选方案。
         """
-        output_path = output_dir / f"{video_id}.m4a"
+        output_path = output_dir / f"{video_id}.{ext}"
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         logger.info(f"[tikhub] Using simple download method (non-streaming)")

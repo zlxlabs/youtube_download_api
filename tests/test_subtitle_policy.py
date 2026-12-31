@@ -20,6 +20,7 @@ from src.utils.logger import logger
     ({"url": "https://example.test/?acont=original&xtags=acont=dubbed-auto"}, -1),
     ({"audioTrack": [], "audio_track": {"audioIsDefault": True}}, 2),
     ({"audioTrack": {"id": "zh.4"}}, 2),
+    ({"url": "https://example.test/dubbed-auto", "audioTrack": {"id": "zh.4"}}, -1),
     ({"original": True, "audioTrackType": "DUBBED"}, -1),
     ({"audio_track": {"isOriginal": True, "isDubbed": True}}, -1),
     ({"language_preference": 10, "format_note": "English Dubbed"}, -1),
@@ -45,6 +46,8 @@ def test_multiple_bitrates_and_drc_are_one_unlabeled_audio_track():
     assert {audio_track_identity(stream) for stream in formats} == {"unlabeled"}
     assert audio_lock_reason(formats[1], formats) == "single_audio_stream"
     assert ytdlp_audio_decision({"formats": formats}, audio_quality=128) == "single_audio_stream"
+    processed = {**formats[1], "formats": formats, "language_preference": 10}
+    assert ytdlp_audio_decision(processed, selected=processed) == "single_audio_stream"
 
 
 @pytest.mark.parametrize("other", [

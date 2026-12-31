@@ -65,6 +65,7 @@ class FakeTikHubAPI:
     requests: list[tuple[str, dict[str, str]]] = field(default_factory=list)
     audio_requests: list[httpx.Request] = field(default_factory=list)
     expected_audio_url: str = AUDIO_URL
+    audio_content: bytes = AUDIO_CONTENT
 
     def params_for(self, endpoint: str) -> list[dict[str, str]]:
         return [params for path, params in self.requests if path == f"{WEB_V2}/{endpoint}"]
@@ -73,7 +74,7 @@ class FakeTikHubAPI:
         assert request.method == "GET"
         if str(request.url) == self.expected_audio_url:
             self.audio_requests.append(request)
-            return httpx.Response(200, content=AUDIO_CONTENT)
+            return httpx.Response(200, content=self.audio_content)
         assert request.url.host == "api.tikhub.io"
         assert request.headers["Authorization"] == "Bearer tikhub-test-key"
         assert request.headers["accept"] == "application/json"
@@ -188,7 +189,7 @@ async def _files_for(stack: TikHubStack) -> dict:
 def _assert_audio_bytes(stack: TikHubStack, files: dict) -> None:
     audio_record = files["audio"]
     assert audio_record is not None
-    assert (stack.settings.data_dir / audio_record.filepath).read_bytes() == AUDIO_CONTENT
+    assert (stack.settings.data_dir / audio_record.filepath).read_bytes() == stack.fake.audio_content
 
 
 @pytest.mark.asyncio
@@ -218,6 +219,8 @@ async def test_tikhub_audio_proof_controls_second_worker_request(stack, case, ex
             other = {**streams[-1], "audioTrack": {"id": "en.alternate"}}
         streams = [selected, other]
     stack.fake.expected_audio_url = selected["url"]
+    if selected["ext"] == "webm":
+        stack.fake.audio_content = b"\x1a\x45\xdf\xa3 fixture WebM"
     stack.fake.streams["adaptive_formats"] = streams
     stack.fake.streams["formats"][0]["audioTrack"] = {"id": "video-only"}
     worker = _make_worker(stack)
@@ -228,6 +231,7 @@ async def test_tikhub_audio_proof_controls_second_worker_request(stack, case, ex
     active = await stack.db.get_file_by_video(TEST_VIDEO_ID, FileType.AUDIO)
     assert (active.id, active.decision_reason) == (second.audio_file_id, expected)
     assert old.decision_reason == expected
+    assert old.format == active.format == selected["ext"]
     assert second.reused_audio is (expected is not None)
     assert old.is_superseded is (expected is None)
     assert (first.audio_file_id == second.audio_file_id) is (expected is not None)

@@ -240,11 +240,12 @@ def original_audio_rank(stream: dict[str, Any]) -> int:
     track_id = str(track.get("id") or "").lower()
     markers = (stream.get("format_note"), track.get("displayName"), track.get("display_name"),
                stream.get("audioTrackType"), track.get("audioTrackType"), track_id)
-    if any("dubbed" in str(marker).lower() for marker in (*contents, *markers)) or any(
-        data.get(key) is True for data in (stream, track) for key in ("isDubbed", "is_dubbed")
-    ):
+    if ("dubbed-auto" in str(stream.get("url") or "").lower()
+            or any("dubbed" in str(marker).lower() for marker in (*contents, *markers)) or any(
+                data.get(key) is True for data in (stream, track) for key in ("isDubbed", "is_dubbed")
+            )):
         return -1
-    if "original" in contents or track_id.endswith(".4") or "original" in track_id or any(
+    if "original" in contents or re.search(r"\.4(?:\D|$)", track_id) or "original" in track_id or any(
         data.get(key) is True for data in (stream, track)
         for key in ("original", "isOriginal", "audioIsDefault")
     ):
@@ -314,6 +315,11 @@ def select_ytdlp_audio(
 def ytdlp_audio_decision(
     info: dict[str, Any], *, selected: dict[str, Any] | None = None, audio_quality: int | None = None,
 ) -> str | None:
+    streams = list(_ytdlp_audio_streams(info))
     if selected is None:
         selected = next(iter(select_ytdlp_audio(info, audio_quality=audio_quality)), None)
-    return audio_lock_reason(selected, _ytdlp_audio_streams(info))
+    elif selected is info and streams:
+        # yt-dlp overlays the selected format on video-level metadata; read proof from the format itself.
+        selected = next((fmt for fmt in streams if fmt.get("format_id") == info.get("format_id")
+                         and fmt.get("url") == info.get("url")), None)
+    return audio_lock_reason(selected, streams)
