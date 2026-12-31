@@ -196,7 +196,9 @@ def ytdlp_audio_language(info: dict[str, Any]) -> str | None:
     return None
 
 
-AUDIO_REUSE_REASONS = ("original_audio_locked", "single_audio_stream")
+ORIGINAL_AUDIO_LOCKED = "original_audio_locked"
+SINGLE_AUDIO_STREAM = "single_audio_stream"
+AUDIO_REUSE_REASONS = (ORIGINAL_AUDIO_LOCKED, SINGLE_AUDIO_STREAM)
 
 
 def _audio_track(stream: dict[str, Any]) -> dict[str, Any]:
@@ -267,13 +269,13 @@ def audio_lock_reason(
     if selected is not None:
         rank = original_audio_rank(selected)
         if rank > 0:
-            return AUDIO_REUSE_REASONS[0]
+            return ORIGINAL_AUDIO_LOCKED
         if rank == 0:
             rows = list(all_audio_streams)
             if all(original_audio_rank(row) >= 0 for row in rows) and len({
                 audio_track_identity(row) for row in rows
             }) == 1:
-                return AUDIO_REUSE_REASONS[1]
+                return SINGLE_AUDIO_STREAM
     logger.info("AUDIO-LOCK-UNVERIFIED: no original-audio proof for selected stream")
     return None
 
@@ -294,9 +296,10 @@ def select_ytdlp_audio(
             continue
         direct = not str(fmt.get("protocol", "")).startswith(("http_dash_segments", "m3u8"))
         abr = fmt.get("abr")
-        numeric = isinstance(abr, (float, int))
-        budget = numeric and (audio_quality is None or abr <= audio_quality)
-        closeness = (abr if budget else -abr) if numeric else float("-inf")
+        budget, closeness = False, float("-inf")
+        if isinstance(abr, (float, int)):
+            budget = audio_quality is None or abr <= audio_quality
+            closeness = abr if budget else -abr
         key = (rank, direct, _audio_preference(fmt), budget, closeness, fmt.get("ext") == "m4a")
         if best_key is None or key >= best_key:
             best, best_key = fmt, key
