@@ -110,13 +110,17 @@ def is_automatic_track(code: str, data: dict[str, Any], url: str) -> bool:
 def ytdlp_subtitle_tracks(info: dict[str, Any]) -> Iterable[SubtitleTrack]:
     for key in ("subtitles", "automatic_captions"):
         for lang, formats in (info.get(key) or {}).items():
-            if not language_family(_subtitle_language(lang)):
+            # Only chat tracks and unusable keys are dropped here. Keys with no determinable
+            # family (und, mul, zh_CN) must reach the catalog so a refusal is not mistaken
+            # for an empty catalog; choose_subtitle rejects them.
+            if not isinstance(lang, str) or not lang.strip() or lang.lower().startswith("live_chat"):
                 continue
             for fmt in sorted(formats, key=lambda f: {"json3": 0, "vtt": 1}.get(f.get("ext"), 2)):
                 if url := fmt.get("url"):
                     is_auto = key == "automatic_captions" or is_automatic_track(lang, fmt, url)
                     source_lang = _query(url).get("lang", [lang])[0]
-                    if not is_auto or language_family(source_lang) != language_family(_subtitle_language(lang)):
+                    lang_family = language_family(_subtitle_language(lang))
+                    if not is_auto or lang_family is None or language_family(source_lang) != lang_family:
                         source_lang = lang
                     yield SubtitleTrack(source_lang, url, fmt.get("ext") or "vtt", is_auto, is_translated_track(fmt, url))
 

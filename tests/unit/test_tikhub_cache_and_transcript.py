@@ -657,6 +657,19 @@ async def test_service_and_ytdlp_fetch_known_language_without_probe(stack, monke
     assert len(stack.fake.params_for("get_video_captions_result")) == 3
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("captions", "expected_refused"), [
+    ({"subtitles": {"und": [{"url": "https://example.test/captions?lang=und"}]}}, True),
+    ({"subtitles": {"live_chat": [{"url": "https://example.test/chat", "ext": "json3"}]}}, False),
+])
+async def test_ytdlp_tikhub_path_flags_only_real_catalogs(stack, captions, expected_refused):
+    downloader = YouTubeDownloader(stack.settings)
+    path, provenance, refused = await downloader._fetch_subtitle_via_tikhub({
+        "formats": [{"language": "en", "language_preference": 0, "acodec": "opus"}], **captions,
+    }, stack.tmp, TEST_VIDEO_ID)
+    assert (path, provenance, refused) == (None, None, expected_refused)
+
+
 def test_legacy_stream_download_method_removed() -> None:
     assert not hasattr(TikHubDownloader, "_download_audio")
 

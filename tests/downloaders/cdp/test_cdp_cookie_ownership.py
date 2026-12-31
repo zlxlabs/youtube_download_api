@@ -164,6 +164,37 @@ async def test_cdp_never_fetches_retranslated_captions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("captions", "expected_refused"), [
+    ({"subtitles": {"und": [{"url": "https://example.test/captions?lang=und", "ext": "vtt"}]}}, True),
+    ({"subtitles": {"live_chat": [{"url": "https://example.test/chat", "ext": "json3"}]}}, False),
+])
+async def test_cdp_refuses_unclassifiable_catalog_but_not_chat_tracks(
+    downloader, tmp_path, monkeypatch, captions, expected_refused,
+):
+    cdp, _ = downloader
+    cdp.settings.cdp_quick_mode = True
+    common = {"vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a"}
+    info = {
+        "id": "video", "title": "An English interview", "language": "en",
+        "formats": [{**common, "format_id": "original", "language": "en", "abr": 96,
+                     "language_preference": 10, "url": "https://example.test/original"}],
+        **captions,
+    }
+
+    def extract(_url, opts):
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.process_ie_result(info, download=False)
+
+    download_subtitle = AsyncMock(return_value=tmp_path / "captions.vtt")
+    monkeypatch.setattr(cdp._audio_downloader, "_ytdlp_extract_info", extract)
+    monkeypatch.setattr(cdp._audio_downloader, "download_subtitle", download_subtitle)
+    result = await cdp.download_resources("https://example.test/video", "video", tmp_path, include_audio=False)
+    assert result.has_transcript is False
+    assert result.transcript_rejected_by_policy is expected_refused
+    download_subtitle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["extract", "fallback"])
 async def test_cancellation_waits_for_ytdlp_cookie_reader(downloader, tmp_path, monkeypatch, stage):
     cdp, _ = downloader

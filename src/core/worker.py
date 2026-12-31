@@ -990,10 +990,9 @@ class DownloadWorker:
                     await self._update_video_resource(
                         task.video_id,
                         video_info,
-                        has_native_transcript=(
-                            None if first_result.transcript_rejected_by_policy else first_result.has_transcript
-                        ),
-                        clear_has_native_transcript=first_result.transcript_rejected_by_policy is True,
+                        has_native_transcript=(None if (first_result.transcript_rejected_by_policy or not need_transcript)
+                                               else first_result.has_transcript),
+                        clear_has_native_transcript=(need_transcript and first_result.transcript_rejected_by_policy is True),
                     )
 
                     logger.info(

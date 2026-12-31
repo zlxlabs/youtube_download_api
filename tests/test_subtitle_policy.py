@@ -159,3 +159,29 @@ def test_ytdlp_audio_language_requires_independent_evidence():
 def test_translation_metadata_excludes_track(marker):
     tracks = ytdlp_subtitle_tracks({"subtitles": {"en": [{"url": "https://example.test/raw", **marker}]}})
     assert choose_subtitle(tracks, audio_language="en") is None
+
+
+@pytest.mark.parametrize("catalog", [
+    {"subtitles": {"und": [{"url": "https://example.test/?lang=und", "ext": "vtt"}]}},
+    {"subtitles": {"zh_CN": [{"url": "https://example.test/?lang=zh_CN", "ext": "vtt"}]}},
+    {"automatic_captions": {"und": [{"url": "https://example.test/?lang=invalid"}]}},
+    {"subtitles": {" ": [{"url": "https://example.test/blank"}]}},
+])
+def test_unclassifiable_track_key_reaches_the_catalog_and_is_refused(catalog):
+    """An undecidable key must still count as a non-empty catalog that policy refused."""
+    tracks = list(ytdlp_subtitle_tracks(catalog))
+    key = next(iter(catalog.get("subtitles", catalog.get("automatic_captions"))))
+    if not key.strip():
+        assert tracks == []
+    else:
+        (track,) = tracks
+        assert track.lang == key
+        assert choose_subtitle(tracks, audio_language="en", title="An English interview") is None
+
+
+def test_chat_tracks_are_not_a_caption_catalog():
+    tracks = list(ytdlp_subtitle_tracks({
+        "subtitles": {"live_chat": [{"url": "https://example.test/chat", "ext": "json3"}]},
+        "automatic_captions": {"live_chat_replay": [{"url": "https://example.test/replay"}]},
+    }))
+    assert tracks == []
