@@ -136,7 +136,10 @@ async def test_cdp_never_fetches_retranslated_captions(
             "en-orig": [{"url": "https://example.test/captions?lang=en"}],
             "zh-Hans": [{"url": "https://example.test/captions?lang=en&tlang=zh-Hans"}],
         },
-        "subtitles": {"zh-Hans": [{"url": caption}]} if manual else {},
+        "subtitles": {"zh-Hans": [
+            {"url": "https://example.test/translated?lang=zh-Hans", "ext": "json3", "isTranslated": True},
+            {"url": caption, "ext": "vtt"},
+        ]} if manual else {},
     }
 
     def extract(_url, opts):

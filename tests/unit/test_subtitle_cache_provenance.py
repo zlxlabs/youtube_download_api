@@ -85,14 +85,21 @@ async def test_new_task_cache_admission(test_db, test_settings, file_service, po
     assert (test_settings.data_dir / record.filepath).read_bytes() == b"captions"
 
 
-@pytest.mark.parametrize("quality", [None, "source"])
+@pytest.mark.parametrize(("quality", "old_provenance"), [
+    (None, None), ("source", None), (None, SubtitleProvenance("en", True, "en", "audio_language_match")),
+])
 @pytest.mark.asyncio
-async def test_refresh_preserves_historical_content(test_db, file_service, tmp_path, quality):
+async def test_refresh_preserves_historical_content(test_db, file_service, tmp_path, quality, old_provenance):
     video_id = "dQw4w9WgXcQ"
     await test_db.get_or_create_video_resource(video_id)
     old = tmp_path / "old.vtt"
     old.write_bytes(b"old")
-    legacy = await file_service.create_file_record(video_id, FileType.TRANSCRIPT, old, quality=quality, language="en")
+    legacy = await file_service.create_file_record(
+        video_id, FileType.TRANSCRIPT, old, quality=quality, language="en", subtitle_provenance=old_provenance,
+    )
+    if old_provenance:
+        file_service.settings.subtitle_policy = "manual_only"
+    assert (await file_service.get_all_files_for_video(video_id, for_reuse=True))["transcript"] is None
     new = tmp_path / "has-no-language.srt"
     new.write_bytes(b"replacement")
     refreshed = await file_service.create_file_record(
@@ -108,7 +115,10 @@ async def test_refresh_preserves_historical_content(test_db, file_service, tmp_p
     assert archived.filepath == legacy.filepath
     old_record, old_file = await file_service.get_file(legacy.id)
     assert old_record.filepath == legacy.filepath and old_record.format == "vtt"
-    assert old_record.is_auto is old_record.audio_language is old_record.decision_reason is None
+    if old_provenance:
+        assert old_record.is_auto is True and old_record.decision_reason == old_provenance.decision_reason
+    else:
+        assert old_record.is_auto is old_record.audio_language is old_record.decision_reason is None
     assert old_file.read_bytes() == b"old"
     assert (await file_service.get_all_files_for_video(video_id, for_reuse=True))["transcript"].id == refreshed.id
 

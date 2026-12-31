@@ -101,11 +101,11 @@ def ytdlp_subtitle_tracks(info: dict[str, Any]) -> Iterable[SubtitleTrack]:
                 continue
             for fmt in sorted(formats, key=lambda f: {"json3": 0, "vtt": 1}.get(f.get("ext"), 2)):
                 if url := fmt.get("url"):
-                    yield SubtitleTrack(
-                        lang, url, fmt.get("ext") or "vtt",
-                        key == "automatic_captions" or is_automatic_track(lang, fmt, url),
-                        is_translated_track(fmt, url),
-                    )
+                    is_auto = key == "automatic_captions" or is_automatic_track(lang, fmt, url)
+                    source_lang = _query(url).get("lang", [lang])[0]
+                    if not is_auto or language_family(source_lang) != language_family(_subtitle_language(lang)):
+                        source_lang = lang
+                    yield SubtitleTrack(source_lang, url, fmt.get("ext") or "vtt", is_auto, is_translated_track(fmt, url))
 
 
 def choose_subtitle(
@@ -155,7 +155,8 @@ def ytdlp_audio_language(info: dict[str, Any]) -> str | None:
             continue
         url = (fmt.get("url") or "").lower()
         query = _query(url)
-        if "dubbed-auto" in url or "dubbed-auto" in str(fmt.get("format_note") or "").lower():
+        if ("dubbed-auto" in url or "dubbed-auto" in query.get("acont", ())
+                or "dubbed-auto" in str(fmt.get("format_note") or "").lower()):
             continue
         original = "original" in query.get("acont", ())
         preference = fmt.get("language_preference")

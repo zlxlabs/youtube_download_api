@@ -86,9 +86,11 @@ def test_missing_audio_language_does_not_admit_translated_track() -> None:
         _sub("en", "https://youtube.com/api/timedtext?lang=en"),
         _sub("en-orig", "https://youtube.com/api/timedtext?lang=en-orig"),
     ]
+    assert choose_subtitle(tracks, title="An English interview") is None
+    tracks.append(_sub("en", "https://youtube.com/api/timedtext?lang=en", auto=False))
     track, evidence = choose_subtitle(tracks, title="An English interview")
-    assert track.url == "https://youtube.com/api/timedtext?lang=en"
-    assert evidence.language == "en"
+    assert track == tracks[-1]
+    assert evidence.language == "en" and evidence.is_auto is False
     assert choose_subtitle(tracks[:1], title="中文訪談") is None
 
 
