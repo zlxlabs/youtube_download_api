@@ -79,7 +79,7 @@ async def test_audio_extraction_options_use_yt_dlp_defaults_and_log_warnings(mon
 @pytest.mark.parametrize("case, expected, format_id", [
     ("bitrate", "single_audio_stream", "140"),
     ("original", "original_audio_locked", "251"),
-    ("preference", "original_audio_locked", "139"),
+    ("preference", None, "139"),
 ])
 async def test_ytdlp_actual_format_callback_and_second_task_cache(
     monkeypatch, test_db, test_settings, file_service, case, expected, format_id,
@@ -91,7 +91,8 @@ async def test_ytdlp_actual_format_callback_and_second_task_cache(
         rows = [rows[1] | {"url": rows[1]["url"] + "&xtags=acont=dubbed-auto:lang=en", "language_preference": 10},
                 rows[-1] | {"audioTrack": {"isOriginal": True}, "language": "zh"}]
     else:
-        rows = [rows[0] | {"language_preference": 10}, rows[1] | {"language_preference": 0}]
+        rows = [rows[0] | {"language_preference": 10, "language": "en"},
+                rows[1] | {"language_preference": 0, "language": "zh"}]
     test_settings.dry_run = False
     test_settings.audio_quality = 128
     ytdlp = YtdlpDownloader(test_settings)
@@ -116,10 +117,15 @@ async def test_ytdlp_actual_format_callback_and_second_task_cache(
     first, second = [await worker._execute_task(task) for task in tasks]
     active = await test_db.get_file(first["audio_file_id"])
     assert active.decision_reason == expected
-    assert second["reused_audio"] is True and second["audio_file_id"] == active.id
+    assert second["reused_audio"] is (expected is not None)
+    assert (second["audio_file_id"] == active.id) is (expected is not None)
+    assert active.is_superseded is (expected is None)
+    active_second = await test_db.get_file(second["audio_file_id"])
+    assert active_second.decision_reason == expected and not active_second.is_superseded
     selected_url = next(row["url"] for row in rows if row["format_id"] == format_id)
-    assert fetched == [(format_id, selected_url)]
+    assert fetched == [(format_id, selected_url)] * (1 if expected is not None else 2)
     assert (file_service.data_dir / active.filepath).read_bytes() == selected_url.encode()
+    assert (file_service.data_dir / active_second.filepath).read_bytes() == selected_url.encode()
 
 
 @pytest.mark.asyncio

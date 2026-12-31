@@ -202,6 +202,7 @@ async def test_cdp_refuses_unclassifiable_catalog_but_not_chat_tracks(
 @pytest.mark.parametrize("case, expected, format_id", [
     ("single", "single_audio_stream", "140"),
     ("original", "original_audio_locked", "251"),
+    ("manifest-proof", "original_audio_locked", "251"),
     ("reextracted", None, "140"),
 ])
 async def test_cdp_audio_proof_reaches_worker_cache(
@@ -215,14 +216,19 @@ async def test_cdp_audio_proof_reaches_worker_cache(
     rows = json.loads((Path(__file__).parents[2] / "fixtures/youtube_single_track_audio_formats.json").read_text())
     original = rows[-1] | {"url": rows[-1]["url"] + "&xtags=acont%3Doriginal%3Alang%3Dzh"}
     dub = rows[1] | {"url": rows[1]["url"] + "&acont=dubbed-auto&lang=en", "language_preference": 10}
+    formats = rows if case == "single" else [dub, original]
+    if case == "manifest-proof":
+        original = rows[-1] | {"audioTrack": {"id": "zh.main"}, "abr": 48}
+        manifest = original | {"url": "https://example.test/audio.mpd", "format_id": "manifest",
+                               "protocol": "https", "audioIsDefault": True, "abr": 128}
+        formats = [manifest, dub, original]
+    selected = original if case in {"original", "manifest-proof"} else rows[1]
     fetched = []
 
     class OfflineYoutubeDL(yt_dlp.YoutubeDL):
         def extract_info(self, url, download=True):
-            formats = [dub, original] if case != "single" else rows
-            if download:
-                formats = [rows[1] | {"language": "es"}, rows[-1] | {"language": "fr"}]
-            return self.process_video_result({"id": "video000001", "title": "Fixture", "formats": deepcopy(formats)},
+            catalog = [rows[1] | {"language": "es"}, rows[-1] | {"language": "fr"}] if download else formats
+            return self.process_video_result({"id": "video000001", "title": "Fixture", "formats": deepcopy(catalog)},
                                              download=download)
 
         def process_info(self, info):
@@ -230,8 +236,8 @@ async def test_cdp_audio_proof_reaches_worker_cache(
             Path(self.prepare_filename(info)).write_bytes(info["url"].encode())
 
     async def download_url(*, url, target_path, **kwargs):
-        assert url == (original if case == "original" else rows[1])["url"]
-        fetched.append(str(original["format_id"] if case == "original" else rows[1]["format_id"]))
+        assert url == selected["url"]
+        fetched.append(selected["format_id"])
         target_path.write_bytes(url.encode())
         return True
 
@@ -248,7 +254,7 @@ async def test_cdp_audio_proof_reaches_worker_cache(
     assert second["reused_audio"] is (expected is not None)
     assert (first["audio_file_id"] == active.id) is (expected is not None)
     assert fetched == [format_id] * (1 if expected else 2)
-    assert (file_service.data_dir / active.filepath).read_bytes() == (original if case == "original" else rows[1])["url"].encode()
+    assert (file_service.data_dir / active.filepath).read_bytes() == selected["url"].encode()
 
 
 @pytest.mark.asyncio

@@ -21,8 +21,8 @@ from src.downloaders.base import BaseDownloader
 from src.downloaders.exceptions import DownloaderError, DownloaderNotAvailable
 from src.downloaders.models import DownloaderResult, DownloaderType, VideoMetadata
 from src.services.subtitle_policy import (
-    SubtitleProvenance, SubtitleTrack, admit_subtitle, audio_lock_reason, is_automatic_track,
-    is_translated_track, language_family, original_audio_rank,
+    SubtitleProvenance, SubtitleTrack, admit_subtitle, audio_lock_reason, catalog_audio_rank,
+    is_automatic_track, is_translated_track, language_family, original_audio_identities,
 )
 from src.services.tikhub_service import (
     CAPTIONS, TikHubError, fetch_caption_content, request_web_v2,
@@ -358,8 +358,7 @@ class TikHubDownloader(BaseDownloader):
         if not isinstance(streams, dict):
             raise TikHubError("get_video_streams_v2: expected an object in data")
         formats = (streams.get("adaptive_formats") or []) + (streams.get("formats") or [])
-        all_audio_streams = []
-        candidates = []
+        audio_rows = []
         for stream in formats:
             mime = str(stream.get("mime_type") or stream.get("mimeType") or "").split(";", 1)[0].lower()
             preferred_itag = stream.get("itag") in (140, "140")
@@ -367,19 +366,24 @@ class TikHubDownloader(BaseDownloader):
                 mime.startswith("audio/") or preferred_itag or "audioTrack" in stream or "audio_track" in stream
             ):
                 continue
-            all_audio_streams.append(stream)
+            audio_rows.append((stream, mime, preferred_itag))
+        all_audio_streams = [stream for stream, _, _ in audio_rows]
+        originals = original_audio_identities(all_audio_streams)
+        candidates = []
+        for stream, mime, preferred_itag in audio_rows:
             url = stream.get("url")
             if not isinstance(url, str) or not url.strip():
                 continue
             if mime not in ("audio/mp4", "audio/webm") and not (not mime and preferred_itag):
                 continue
-            rank = original_audio_rank(stream)
-            if rank >= 0:
-                ext = "webm" if mime == "audio/webm" else "m4a"
-                candidates.append(((rank, preferred_itag, ext == "m4a"), url, ext, stream))
+            rank = catalog_audio_rank(stream, originals)
+            if rank < 0 or (originals and rank == 0):
+                continue
+            ext = "webm" if mime == "audio/webm" else "m4a"
+            candidates.append(((rank, preferred_itag, ext == "m4a"), url, ext, stream))
         if not candidates:
             audio_lock_reason(None, all_audio_streams)
-            raise TikHubError("No audio URL available")
+            raise TikHubError("No original audio URL available" if originals else "No audio URL available")
         _, url, ext, selected = max(candidates, key=lambda candidate: candidate[0])
         result = (url, ext, audio_lock_reason(selected, all_audio_streams))
         self._api_cache[key] = result
