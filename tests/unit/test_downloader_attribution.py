@@ -139,6 +139,7 @@ class TestDownloaderAttributionOnCompletion:
         await test_db.create_file(
             FileRecord(
                 id="existing-audio-attr",
+                decision_reason="original_audio_locked",
                 video_id=video_id,
                 file_type=FileType.AUDIO,
                 filename="existing.m4a",

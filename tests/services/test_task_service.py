@@ -474,6 +474,7 @@ class TestPrecheckSkipped:
 
         audio_record = FileRecord(
             id="cached-audio-file",
+            decision_reason="original_audio_locked",
             video_id=video_id,
             file_type=FileType.AUDIO,
             filename="cached-audio.m4a",
@@ -711,6 +712,7 @@ class TestActiveTaskDedupCoverage:
         audio_path.write_text("mock audio")
         audio_record = FileRecord(
             id="cached-audio-file-006",
+            decision_reason="original_audio_locked",
             video_id=video_id,
             file_type=FileType.AUDIO,
             filename="cached-audio.m4a",
@@ -769,6 +771,7 @@ class TestActiveTaskDedupCoverage:
         audio_path.write_text("mock audio")
         audio_record = FileRecord(
             id="cached-audio-file-007",
+            decision_reason="original_audio_locked",
             video_id=video_id,
             file_type=FileType.AUDIO,
             filename="cached-audio.m4a",
@@ -833,6 +836,7 @@ class TestTranscriptFallbackHasNativeTranscriptSemantics:
         audio_path.write_text("mock audio")
         audio_record = FileRecord(
             id=f"cached-audio-{video_id}",
+            decision_reason="original_audio_locked",
             video_id=video_id,
             file_type=FileType.AUDIO,
             filename=audio_path.name,

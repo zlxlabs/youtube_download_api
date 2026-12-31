@@ -132,7 +132,7 @@ async def test_audio_cache_hit_preserves_caption_availability_without_delivering
     client, db, files, _, callbacks, outbound = webhook_app
     audio = tmp_path / "audio.m4a"
     audio.write_bytes(b"audio")
-    await files.create_file_record(VIDEO_ID, FileType.AUDIO, audio, quality="128")
+    await files.create_file_record(VIDEO_ID, FileType.AUDIO, audio, quality="128", upload_source="manual")
     if with_transcript:
         transcript = tmp_path / "captions.json"
         transcript.write_bytes(b"[]")
@@ -163,7 +163,7 @@ async def test_cached_transcript_projection_skips_stale_first_record_without_wri
     _, db, files, _, callbacks, _ = webhook_app
     audio = tmp_path / "audio.m4a"
     audio.write_bytes(b"audio")
-    audio_record = await files.create_file_record(VIDEO_ID, FileType.AUDIO, audio, quality="128")
+    audio_record = await files.create_file_record(VIDEO_ID, FileType.AUDIO, audio, quality="128", upload_source="manual")
     stale_source = tmp_path / "stale.json"
     stale_source.write_bytes(b"[]")
     stale = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, stale_source, language="aa", upload_source="manual")
@@ -171,6 +171,7 @@ async def test_cached_transcript_projection_skips_stale_first_record_without_wri
     valid_source.write_bytes(b"[]")
     valid = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, valid_source, language="en", upload_source="manual")
     (files.data_dir / stale.filepath).unlink()
+    await db.execute("UPDATE files SET created_at = '2020-01-01 00:00:00' WHERE id = ?", (valid.id,))
     records = await db.get_files_by_video(VIDEO_ID)
     transcripts = [record for record in records if record.file_type == FileType.TRANSCRIPT]
     assert transcripts[0].id == stale.id

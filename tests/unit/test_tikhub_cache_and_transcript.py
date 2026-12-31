@@ -52,7 +52,7 @@ class FakeTikHubAPI:
     subtitle_status: int = 200
     directory_status: int = 200
     invalid_directory_json: bool = False
-    title: str = "Fixture Video"
+    title: str = "This Fixture Video"
     description: str = "fixture"
     directory: dict = field(default_factory=lambda: {
         "video_id": TEST_VIDEO_ID,
