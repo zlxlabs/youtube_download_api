@@ -14,6 +14,7 @@ from src.db.models import CallbackStatus, ErrorCode, FileType, Task, TaskStatus
 from src.main import app
 from src.services.callback_service import CallbackService, verify_callback_signature
 from src.services.file_service import FileService
+from src.services.subtitle_policy import SubtitleProvenance
 from src.services.task_service import TaskService, build_task_result
 
 VIDEO_ID = "video000123"
@@ -61,7 +62,7 @@ async def test_two_argument_set_services_clears_callback_service(webhook_app, mo
     await db.get_or_create_video_resource(VIDEO_ID)
     transcript = tmp_path / "captions.json"
     transcript.write_bytes(b"[]")
-    await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
+    await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en", upload_source="manual")
     request = {"video_url": VIDEO_URL, "include_audio": False}
     cached = await client.post("/api/v1/tasks", json=request)
     assert cached.status_code == 200
@@ -87,7 +88,10 @@ async def test_cached_request_sends_signed_webhook_without_queueing_download(web
     await files.create_file_record(VIDEO_ID, FileType.AUDIO, audio, quality="128")
     transcript = tmp_path / "captions.json"
     transcript.write_bytes(b"[]")
-    stored = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
+    stored = await files.create_file_record(
+        VIDEO_ID, FileType.TRANSCRIPT, transcript,
+        subtitle_provenance=SubtitleProvenance("en", True, "en-US", "audio_language_match"),
+    )
 
     response = await client.post("/api/v1/tasks", json={
         "video_url": VIDEO_URL, "include_audio": False,
@@ -117,7 +121,8 @@ async def test_cached_request_sends_signed_webhook_without_queueing_download(web
         "expires_at": stored.expires_at.isoformat().replace("+00:00", "Z"),
         "files": {"audio": None, "transcript": {
             "url": f"/api/v1/files/{stored.id}", "size": 2,
-            "format": "json", "bitrate": None, "language": "en",
+            "format": "json", "bitrate": None, "language": "en", "is_auto": True,
+            "audio_language": "en-US", "decision_reason": "audio_language_match",
         }},
     }
 
@@ -131,7 +136,7 @@ async def test_audio_cache_hit_preserves_caption_availability_without_delivering
     if with_transcript:
         transcript = tmp_path / "captions.json"
         transcript.write_bytes(b"[]")
-        await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
+        await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en", upload_source="manual")
 
     response = await client.post("/api/v1/tasks", json={
         "video_url": VIDEO_URL, "include_transcript": False, "callback_url": CALLBACK_URL,
@@ -161,10 +166,10 @@ async def test_cached_transcript_projection_skips_stale_first_record_without_wri
     audio_record = await files.create_file_record(VIDEO_ID, FileType.AUDIO, audio, quality="128")
     stale_source = tmp_path / "stale.json"
     stale_source.write_bytes(b"[]")
-    stale = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, stale_source, language="aa")
+    stale = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, stale_source, language="aa", upload_source="manual")
     valid_source = tmp_path / "valid.json"
     valid_source.write_bytes(b"[]")
-    valid = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, valid_source, language="en")
+    valid = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, valid_source, language="en", upload_source="manual")
     (files.data_dir / stale.filepath).unlink()
     records = await db.get_files_by_video(VIDEO_ID)
     transcripts = [record for record in records if record.file_type == FileType.TRANSCRIPT]
@@ -258,7 +263,7 @@ async def test_active_conflict_does_not_rollback_concurrent_cached_webhook(webho
     await db.get_or_create_video_resource(VIDEO_ID)
     transcript = tmp_path / "captions.json"
     transcript.write_bytes(b"[]")
-    stored = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en")
+    stored = await files.create_file_record(VIDEO_ID, FileType.TRANSCRIPT, transcript, language="en", upload_source="manual")
 
     cache_inserted = asyncio.Event()
     conflict_waiting_for_lock = asyncio.Event()

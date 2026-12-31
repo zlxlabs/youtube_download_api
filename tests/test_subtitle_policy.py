@@ -31,6 +31,7 @@ from src.utils.logger import logger
     (None, "An English interview", ["zh-CN", "en"], [], ("en", False)),
     (None, "123 !", ["zh-CN", "en"], [], None),
     (None, "Un café français", [], ["en-orig"], None),
+    (None, "Bonjour tout le monde", [], ["en-orig"], None),
 ])
 def test_original_only_admission(audio, title, manual, auto, expected):
     tracks = [SubtitleTrack(lang, is_auto=True) for lang in auto] + [SubtitleTrack(lang) for lang in manual]

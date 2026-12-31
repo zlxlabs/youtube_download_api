@@ -396,8 +396,11 @@ class TikHubDownloader(BaseDownloader):
             code = entry["language_code"]
             url = entry.get("base_url") or entry.get("baseUrl") or entry.get("url") or ""
             tracks.append(SubtitleTrack(
-                code, url, is_auto=bool(code.lower().startswith("a.") or code.lower().endswith("-orig")
-                                       or entry.get("is_auto") or entry.get("isAuto") or entry.get("kind") == "asr"),
+                code, url, is_auto=bool(
+                    code.lower().startswith("a.") or code.lower().endswith("-orig")
+                    or entry.get("is_auto") or entry.get("isAuto") or entry.get("is_auto_generated")
+                    or entry.get("kind") == "asr" or self._get_url_param(url, "kind") == "asr"
+                ),
                 is_translated=is_translated_track(entry, url),
             ))
         return admit_subtitle(

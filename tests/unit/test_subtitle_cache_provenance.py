@@ -64,9 +64,9 @@ async def test_new_task_cache_admission(test_db, test_settings, file_service, po
         assert response["result"]["reused_transcript"] is True
         transcript = response["files"]["transcript"]
         assert transcript["language"] == "en"
-        assert transcript["is_auto"] is is_auto
-        assert transcript["audio_language"] == ("en" if reason else None)
-        assert transcript["decision_reason"] == reason
+        assert transcript.get("is_auto") is is_auto
+        assert transcript.get("audio_language") == ("en" if reason else None)
+        assert transcript.get("decision_reason") == reason
     else:
         assert response["files"] is None
     assert (await test_db.get_file(record.id)).id == record.id

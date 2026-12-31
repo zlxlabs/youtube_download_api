@@ -68,7 +68,7 @@ class FakeTikHubAPI:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
-        if str(request.url) in (AUDIO_URL, AUDIO_URL + "&acont=original"):
+        if str(request.url) in (AUDIO_URL, AUDIO_URL + "&acont=original", AUDIO_URL + "&alternate=1"):
             self.audio_requests.append(request)
             return httpx.Response(200, content=AUDIO_CONTENT)
         assert request.url.host == "api.tikhub.io"
@@ -448,6 +448,7 @@ class TestTranscriptTristateThroughWorker:
             original["audioTrack"] = {"displayName": "Chinese (Original)", "id": "zh-CN.4"}
         stack.fake.streams = {"adaptive_formats": [
             {"itag": 140, "url": AUDIO_URL + "&acont=dubbed-auto", "audio_track": {"audioIsDefault": True}},
+            {"itag": 140, "url": AUDIO_URL + "&alternate=1"},
             original,
         ]}
         worker = _make_worker(stack)

@@ -24,6 +24,7 @@ from src.downloaders.models import DownloaderResult, VideoMetadata
 from src.services.callback_service import CallbackService
 from src.services.file_service import FileService
 from src.services.notify import NotificationService
+from src.services.subtitle_policy import SubtitleProvenance
 from src.services.task_service import TaskService
 
 
@@ -87,6 +88,7 @@ class TestDownloaderAttributionOnCompletion:
                 audio_path=audio_file,
                 transcript_path=transcript_file,
                 has_transcript=True,
+                subtitle_provenance=SubtitleProvenance("en", False, "en", "audio_language_match"),
             )
         )
 
@@ -156,6 +158,7 @@ class TestDownloaderAttributionOnCompletion:
                 audio_path=None,
                 transcript_path=transcript_file,
                 has_transcript=True,
+                subtitle_provenance=SubtitleProvenance("en", False, "en", "audio_language_match"),
             )
         )
 
@@ -288,6 +291,7 @@ class TestTranscriptFallbackAttribution:
                 audio_path=None,
                 transcript_path=transcript_file,
                 has_transcript=True,
+                subtitle_provenance=SubtitleProvenance("en", False, "en", "audio_language_match"),
             )
         )
 
@@ -329,6 +333,7 @@ class TestTranscriptFallbackAttribution:
                 filename="cached.en.srt",
                 filepath="cached.en.srt",
                 language="en",
+                upload_source="manual",
             )
         )
 

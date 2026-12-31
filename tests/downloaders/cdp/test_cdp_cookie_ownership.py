@@ -111,18 +111,26 @@ async def test_concurrent_downloads_of_same_video_own_distinct_cookies(downloade
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("manual", [False, True])
-async def test_cdp_locks_original_audio_and_never_fetches_retranslated_captions(downloader, tmp_path, monkeypatch, manual):
+@pytest.mark.parametrize("original_marker", ["url", "preference"])
+async def test_cdp_locks_original_audio_and_never_fetches_retranslated_captions(
+    downloader, tmp_path, monkeypatch, manual, original_marker,
+):
     cdp, _ = downloader
     cdp.settings.cdp_quick_mode = True
-    original = "https://example.test/original?acont=original"
+    original = "https://example.test/original"
+    dub = "https://example.test/dub"
+    if original_marker == "url":
+        original += "?acont=original"
+        dub += "?acont=dubbed-auto"
     caption = "https://example.test/captions?lang=zh-Hans"
     common = {"vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a"}
     info = {
         "id": "video", "title": "普通话访谈", "language": "en",
         "formats": [
             {**common, "format_id": "dub", "language": "en", "abr": 256,
-             "url": "https://example.test/dub?acont=dubbed-auto"},
-            {**common, "format_id": "original", "language": "cmn", "abr": 96, "url": original},
+             "language_preference": 5, "url": dub},
+            {**common, "format_id": "original", "language": "cmn", "abr": 96,
+             "language_preference": 10, "url": original},
         ],
         "automatic_captions": {
             "en-orig": [{"url": "https://example.test/captions?lang=en"}],

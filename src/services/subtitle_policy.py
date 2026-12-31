@@ -48,9 +48,10 @@ def infer_script_language(title: str, description: str = "") -> str | None:
             return "ko"
         if re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", text):
             return "zh"
-    # Latin script is not proof of English; only admit English ASR for ASCII titles.
-    # Exclude URLs, identifiers and digit-only titles from the heuristic.
-    if re.fullmatch(r"[\x20-\x7e]+", title) and re.search(r"\b[A-Za-z]+\s+[A-Za-z]+\b", title):
+    # Latin script alone cannot distinguish English from other Latin languages.
+    words = re.findall(r"\b[A-Za-z]+\b", title.lower())
+    english_markers = {"and", "english", "hello", "how", "the", "this", "what", "why", "with", "your"}
+    if title.isascii() and len(words) >= 2 and english_markers.intersection(words):
         return "en"
     if re.search(r"[A-Za-z\u00c0-\u024f]", title):
         return "latin"
@@ -61,7 +62,8 @@ def is_translated_track(data: dict[str, Any], url: str) -> bool:
     query = parse_qs(urlsplit(url).query, keep_blank_values=True)
     return (
         "tlang" in query
-        or any(data.get(key) for key in ("is_translated", "isTranslated", "tlang", "translation_language"))
+        or any(data.get(key) for key in ("is_translated", "isTranslated", "is_translation", "isTranslation",
+                                         "tlang", "translation_language", "translationLanguage"))
         or str(data.get("kind", "")).lower() in {"translated", "translation"}
     )
 
@@ -119,37 +121,45 @@ def admit_subtitle(
     return selection
 
 
+def _audio_preference(stream: dict[str, Any]) -> float:
+    preference = stream.get("language_preference")
+    return preference if isinstance(preference, (float, int)) else -1
+
+
 def original_audio_rank(stream: dict[str, Any], *, structured: bool = True) -> int:
     """Negative excludes dubs; positive ranks evidence over unmarked streams."""
-    query = parse_qs(urlsplit(stream.get("url") or "").query)
+    url = stream.get("url") or ""
+    query = parse_qs(urlsplit(url).query)
     track = stream.get("audioTrack") or stream.get("audio_track") or {}
     name = str(track.get("displayName") or track.get("display_name") or "").lower()
     track_id = str(track.get("id") or "").lower()
     contents = query.get("acont", [])
     note = str(stream.get("format_note") or "").lower()
-    if (any("dubbed" in value for value in (*contents, note, name, track_id))
+    if ("dubbed-auto" in url.lower() or any("dubbed" in value for value in (*contents, note, name, track_id))
             or track.get("isDubbed") or track.get("is_dubbed")):
         return -1
     if "original" in contents:
         return 3
+    preference = _audio_preference(stream)
+    if "(original)" in note and (structured or preference >= 0):
+        return 2
     if structured and (
         "original" in name or "original" in track_id or track_id.endswith(".4")
-        or track.get("isOriginal") or track.get("is_original")
+        or track.get("isOriginal") or track.get("is_original") or track.get("audioIsOriginal")
     ):
         return 2
-    preference = stream.get("language_preference")
-    return 1 if isinstance(preference, (float, int)) and preference >= 0 else 0
+    return int(preference >= 0)
 
 
 def ytdlp_audio_language(info: dict[str, Any]) -> str | None:
-    evidence: list[tuple[int, str]] = []
+    evidence: list[tuple[tuple[int, float], str]] = []
     for fmt in info.get("formats") or []:
         language = fmt.get("language")
         if fmt.get("acodec") not in (None, "none") and isinstance(language, str) and language_family(language):
             rank = original_audio_rank(fmt, structured=False)
             if rank > 0:
-                evidence.append((rank, language))
-    best_rank = max((rank for rank, _ in evidence), default=0)
+                evidence.append(((rank, _audio_preference(fmt)), language))
+    best_rank = max((rank for rank, _ in evidence), default=None)
     strongest = [language for rank, language in evidence if rank == best_rank]
     if len({language_family(language) for language in strongest}) == 1:
         return strongest[0]
@@ -165,6 +175,6 @@ def select_ytdlp_audio(context: dict[str, Any]) -> Iterable[dict[str, Any]]:
         rank = original_audio_rank(fmt)
         if rank >= 0:
             direct = fmt.get("protocol") not in {"http_dash_segments", "m3u8", "m3u8_native"}
-            candidates.append((rank, direct, fmt))
+            candidates.append((rank, _audio_preference(fmt), direct, fmt))
     if candidates:
-        yield max(candidates, key=lambda item: item[:2])[2]
+        yield max(candidates, key=lambda item: item[:3])[3]

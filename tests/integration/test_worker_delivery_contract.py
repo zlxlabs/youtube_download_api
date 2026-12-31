@@ -281,7 +281,7 @@ async def test_ytdlp_rejects_dub_and_retranslation_then_worker_delivers_audio(st
     response = (await worker.task_service.get_task(saved.id)).model_dump(mode='json')
     assert response['result']['audio_fallback'] is True
     assert response['result']['has_transcript'] is False
-    assert response['video_info']['audio_language'] is None
+    assert response['video_info'].get('audio_language') is None
 
 
 @pytest.mark.asyncio
@@ -449,6 +449,7 @@ async def test_third_party_rate_limit_message_is_neutral(stack, webhook):
         transcript.write_bytes(b'fixture')
         return DownloaderResult(
             True, 'tikhub', VideoMetadata(VIDEO), None, transcript, True,
+            subtitle_provenance=SubtitleProvenance('en', False, 'en', 'audio_language_match'),
             partial_success=True,
             audio_error_code=ErrorCode.RATE_LIMITED.value,
             failure_details={'audio': {

@@ -11,6 +11,7 @@ from datetime import datetime
 from src.core.worker import DownloadWorker
 from src.db.models import Task, TaskStatus, VideoInfo, FileRecord, FileType
 from src.downloaders.models import DownloaderResult, VideoMetadata
+from src.services.subtitle_policy import SubtitleProvenance
 from src.downloaders.exceptions import DownloaderError, AllDownloadersFailed
 from src.db.models import ErrorCode
 
@@ -211,6 +212,7 @@ class TestTranscriptDetectionCache:
             video_metadata=sample_video_metadata,
             audio_path=None,
             transcript_path=Path("/tmp/transcript.json"),
+            subtitle_provenance=SubtitleProvenance("en", False, "en", "audio_language_match"),
             has_transcript=True,
         )
 
