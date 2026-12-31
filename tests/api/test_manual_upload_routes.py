@@ -150,6 +150,6 @@ async def test_manual_upload_conflict_status_uses_audio_proof(stack, tmp_path, s
     active = await service.db.get_file_by_video(VIDEO_ID, FileType.AUDIO)
     if status == 200:
         assert active.id != existing.id and active.upload_source == "manual"
-        assert response.json()["files"]["audio"]["url"].endswith(f"/{active.id}")
+        assert response.json()["files"]["audio"]["url"] == f"/api/v1/files/{active.id}.m4a"
     else:
         assert active.id == existing.id

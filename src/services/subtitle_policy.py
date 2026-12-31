@@ -193,6 +193,8 @@ def ytdlp_audio_language(info: dict[str, Any]) -> str | None:
             evidence.append(((original, preference if isinstance(preference, (int, float)) else -1), language))
     best_rank = max((rank for rank, _ in evidence), default=None)
     strongest = [language for rank, language in evidence if rank == best_rank]
+    if len({language_family(language) for language in strongest}) == 1:
+        return strongest[0]
     return None
 
 
