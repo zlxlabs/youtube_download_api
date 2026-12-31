@@ -11,6 +11,7 @@ import asyncio
 import re
 import threading
 from dataclasses import dataclass
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -21,7 +22,9 @@ from yt_dlp.networking.impersonate import ImpersonateTarget
 from src.config import Settings
 from src.core.ytdlp_error_map import map_ytdlp_error
 from src.db.models import ErrorCode, VideoInfo
-from src.services.subtitle_policy import SubtitleProvenance, admit_subtitle, ytdlp_audio_language, ytdlp_subtitle_tracks
+from src.services.subtitle_policy import (
+    SubtitleProvenance, admit_subtitle, select_ytdlp_audio, ytdlp_audio_language, ytdlp_subtitle_tracks,
+)
 from src.services.tikhub_service import TikHubService
 from src.utils.logger import logger
 
@@ -491,8 +494,7 @@ class YouTubeDownloader:
         """Fetch only an admitted track, using the upstream TikHub language code."""
         selection = admit_subtitle(
             ytdlp_subtitle_tracks(raw_info), audio_language=ytdlp_audio_language(raw_info) or audio_language,
-            title=raw_info.get("title") or "", description=raw_info.get("description") or "",
-            policy=self.settings.subtitle_policy,
+            title=raw_info.get("title") or "", policy=self.settings.subtitle_policy,
         )
         if selection is None:
             return None, None
@@ -646,6 +648,7 @@ class YouTubeDownloader:
         """
         opts = {
             **self._build_base_opts(),
+            "format": partial(select_ytdlp_audio, audio_quality=self.settings.audio_quality),
             "outtmpl": {
                 "default": str(output_dir / "%(id)s.%(ext)s"),
             },

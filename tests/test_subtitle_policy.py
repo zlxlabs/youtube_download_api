@@ -3,7 +3,7 @@ import pytest
 from src.config import Settings
 from src.services.subtitle_policy import (
     SubtitleTrack, admit_subtitle, choose_subtitle, infer_script_language,
-    language_family, ytdlp_audio_language, ytdlp_subtitle_tracks,
+    language_family, select_ytdlp_audio, ytdlp_audio_language, ytdlp_subtitle_tracks,
 )
 from src.utils.logger import logger
 
@@ -30,6 +30,14 @@ from src.utils.logger import logger
     (None, "普通话访谈", ["en"], [], None),
     (None, "An English interview", ["zh-CN", "en"], [], ("en", False)),
     (None, "123 !", ["zh-CN", "en"], [], None),
+    (None, "123 !", ["en"], [], None),
+    (None, "An English interview", ["fr"], [], None),
+    (None, "How AI Works - 中文字幕", [], ["zh-CN", "en"], None),
+    (None, "TED Talk (官方中字)", ["zh-CN", "en"], [], None),
+    (None, "粵語訪談", [], ["yue-Hant"], ("yue-Hant", True)),
+    (None, "粵語訪談", ["yue"], [], ("yue", False)),
+    (None, "中文訪談", ["zh-TW", "yue"], [], None),
+    ("cmn", "粵語訪談", ["yue"], [], None),
     (None, "Un café français", [], ["en-orig"], None),
     (None, "Bonjour tout le monde", [], ["en-orig"], None),
 ])
@@ -51,9 +59,10 @@ def test_mandarin_family(language):
     assert language_family("yue-HK") == "yue"
 
 
-def test_description_disambiguates_latin_title_but_not_empty_title():
-    assert infer_script_language("A video", "日本語の説明") == "ja"
-    assert infer_script_language("42", "日本語の説明") is None
+def test_title_on_its_own_determines_script():
+    assert infer_script_language("A video") is None
+    assert infer_script_language("日本語の説明") == "ja"
+    assert infer_script_language("42") is None
 
 
 def test_translated_format_is_never_admitted_even_when_language_matches():
@@ -77,7 +86,7 @@ def test_manual_only_settings_and_rejection_log(monkeypatch):
     sink = logger.add(lambda message: messages.append(str(message)), level="INFO")
     try:
         assert admit_subtitle([SubtitleTrack("en", is_auto=True)], audio_language="en",
-                              title="", description="", policy=settings.subtitle_policy) is None
+                              title="", policy=settings.subtitle_policy) is None
     finally:
         logger.remove(sink)
     assert any("SUBTITLE-REJECTED" in message and "policy=manual_only" in message for message in messages)
@@ -97,3 +106,11 @@ def test_ytdlp_audio_language_requires_independent_evidence():
     assert ytdlp_audio_language(info) == "ja-JP"
     info["formats"].append({**audio, "language": "zh-TW", "url": "https://example.test/?acont=original"})
     assert ytdlp_audio_language(info) == "zh-TW"
+
+
+@pytest.mark.parametrize("protocol", ["m3u8", "m3u8_native", "http_dash_segments"])
+def test_direct_original_beats_higher_preference_manifest(protocol):
+    audio = {"acodec": "opus", "vcodec": "none", "url": "https://example.test/?acont=original"}
+    direct = dict(audio, protocol="https", language_preference=5)
+    manifest = dict(audio, protocol=protocol, language_preference=10)
+    assert list(select_ytdlp_audio({"formats": [direct, manifest]})) == [direct]

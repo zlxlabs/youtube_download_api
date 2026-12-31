@@ -477,8 +477,17 @@ class Database:
             await self.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at)"
             )
-            from src.db.file_uniqueness_migration import migrate_audio_file_uniqueness
-            await migrate_audio_file_uniqueness(self, self.data_dir)
+            if not await self._fetchone(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'ux_files_active_audio'"
+            ):
+                from src.db.file_uniqueness_migration import migrate_audio_file_uniqueness
+
+                await migrate_audio_file_uniqueness(self, self.data_dir)
+                await self.execute("DROP INDEX ux_files_video_audio")
+                await self.execute("""
+                    CREATE UNIQUE INDEX ux_files_active_audio ON files(video_id)
+                    WHERE file_type = 'audio' AND quality IS NOT ('superseded:' || id)
+                """)
 
     # ==================== Video Resource Operations ====================
 
@@ -833,30 +842,23 @@ class Database:
     # ==================== File Operations ====================
 
     async def create_file(self, file: FileRecord) -> None:
-        """Publish a file, retaining the ID of an auto transcript refreshed in place."""
+        """Publish a new artifact without changing bytes served under historical IDs."""
         async with self.transaction():
-            if file.file_type == FileType.TRANSCRIPT and file.upload_source == "auto" and file.decision_reason:
-                # SQLite UNIQUE does not match NULL quality. Match the logical key
-                # under the write transaction and retain the historical task's FK.
-                refreshed = await self._fetchone(
-                    """
-                    UPDATE files SET filename = ?, filepath = ?, size = ?, format = ?,
-                        is_auto = ?, audio_language = ?, decision_reason = ?,
-                        last_accessed_at = ?, expires_at = ?
-                    WHERE id = (
-                        SELECT id FROM files WHERE video_id = ? AND file_type = 'transcript'
-                            AND quality IS ? AND language IS ?
+            if file.upload_source == "auto" and file.decision_reason:
+                if file.file_type == FileType.AUDIO:
+                    # Release the active slot only for untrusted legacy audio, not a concurrent winner.
+                    await self.execute("""
+                        UPDATE files SET quality = 'superseded:' || id
+                        WHERE video_id = ? AND file_type = 'audio' AND decision_reason IS NULL
+                            AND quality IS NOT ('superseded:' || id)
                             AND COALESCE(NULLIF(upload_source, ''), 'auto') = 'auto'
-                        ORDER BY created_at DESC, id LIMIT 1
-                    ) RETURNING id
-                    """,
-                    (file.filename, file.filepath, file.size, file.format, file.is_auto,
-                     file.audio_language, file.decision_reason, file.last_accessed_at,
-                     file.expires_at, file.video_id, file.quality, file.language),
-                )
-                if refreshed is not None:
-                    file.id = refreshed["id"]
-                    return
+                    """, (file.video_id,))
+                elif file.quality is not None and file.language is not None:
+                    await self.execute("""
+                        UPDATE files SET quality = 'superseded:' || id
+                        WHERE video_id = ? AND file_type = 'transcript' AND quality = ? AND language = ?
+                            AND COALESCE(NULLIF(upload_source, ''), 'auto') = 'auto'
+                    """, (file.video_id, file.quality, file.language))
             await self.execute(
                 """
                 INSERT INTO files (
@@ -919,7 +921,10 @@ class Database:
         Returns:
             FileRecord or None if not found.
         """
-        sql = "SELECT * FROM files WHERE video_id = ? AND file_type = ?"
+        sql = """
+            SELECT * FROM files WHERE video_id = ? AND file_type = ?
+                AND quality IS NOT ('superseded:' || id)
+        """
         params: list[Any] = [video_id, file_type.value]
 
         if quality is not None:
@@ -931,7 +936,7 @@ class Database:
             sql += " AND language = ?"
             params.append(language)
 
-        row = await self._fetchone(sql, tuple(params))
+        row = await self._fetchone(sql + " ORDER BY created_at DESC, id DESC LIMIT 1", tuple(params))
         return self._row_to_file(row) if row else None
 
     async def get_files_by_video(self, video_id: str) -> list[FileRecord]:
@@ -945,7 +950,7 @@ class Database:
             List of file records.
         """
         rows = await self._fetchall(
-            "SELECT * FROM files WHERE video_id = ?", (video_id,)
+            "SELECT * FROM files WHERE video_id = ? ORDER BY created_at DESC, id DESC", (video_id,)
         )
         return [self._row_to_file(row) for row in rows]
 

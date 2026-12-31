@@ -11,9 +11,11 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from src.api.schemas import CreateTaskRequest
 from src.config import Settings
 from src.core.downloader import YouTubeDownloader
 from src.core.worker import DownloadWorker
+from src.db.database import Database
 from src.db.models import ErrorCode, FileType, Task, TaskPriority, TaskStatus
 from src.downloaders.exceptions import AllDownloadersFailed, DownloaderError
 from src.downloaders.manager import DownloaderManager
@@ -50,6 +52,8 @@ class FakeTikHubAPI:
     subtitle_status: int = 200
     directory_status: int = 200
     invalid_directory_json: bool = False
+    title: str = "Fixture Video"
+    description: str = "fixture"
     directory: dict = field(default_factory=lambda: {
         "video_id": TEST_VIDEO_ID,
         "captions": [{"language_code": "en", "language_name": "English"}],
@@ -90,8 +94,8 @@ class FakeTikHubAPI:
         assert video_id in (TEST_VIDEO_ID, "anotherVideo")
         if path == f"{WEB_V2}/get_video_info_v2":
             assert params == {"video_id": video_id, "need_format": "true"}
-            payload = {"title": "Fixture Video", "author": "Fixture Channel", "channel_id": "UC123",
-                       "length_seconds": 12, "description": "fixture", "view_count": 42,
+            payload = {"title": self.title, "author": "Fixture Channel", "channel_id": "UC123",
+                       "length_seconds": 12, "description": self.description, "view_count": 42,
                        "upload_date": "2026-12-02", "thumbnail_url": "https://i.ytimg.com/fixture.jpg",
                        "captions": [], "live_status": "is_live"}
         elif path == f"{WEB_V2}/get_video_streams_v2":
@@ -106,7 +110,7 @@ class FakeTikHubAPI:
             payload = self.directory
         else:
             assert path == f"{WEB_V2}/get_video_captions", request.url
-            assert params["language_code"] in ("en", "zh-Hans", "zh-CN", "zh-TW", "a.en")
+            assert params["language_code"] in ("en", "zh-Hans", "zh-CN", "zh-TW", "a.en", "a.zh")
             assert params == {"video_id": video_id, "language_code": params["language_code"], "format": "srt"}
             if self.subtitle_status != 200:
                 return httpx.Response(self.subtitle_status)
@@ -409,16 +413,18 @@ class TestTranscriptTristateThroughWorker:
         await stack.db.create_task(Task(id="old-task", video_id=TEST_VIDEO_ID, video_url=TEST_VIDEO_URL,
                                         status=TaskStatus.COMPLETED, transcript_file_id=old.id))
         final = await _run_task(stack, worker, True, True, "t-200")
-        assert final.transcript_file_id == old.id
+        assert final.transcript_file_id and final.transcript_file_id != old.id
         assert not final.reused_transcript
         historical = await stack.db.get_task("old-task")
         assert historical.transcript_file_id == old.id
-        assert (stack.settings.data_dir / old.filepath).read_text(encoding="utf-8") == "old transcript"
+        historical_file, historical_path = await worker.file_service.get_file(historical.transcript_file_id)
+        assert historical_file.filepath == old.filepath and historical_file.decision_reason is None
+        assert historical_path.read_text(encoding="utf-8") == "old transcript"
         assert final.status == TaskStatus.COMPLETED
         resource = await stack.db.get_video_resource(TEST_VIDEO_ID)
         assert resource is not None and resource.has_native_transcript is True
         files = await _files_for(stack)
-        assert files["transcript"] is not None
+        assert files["transcript"].id == final.transcript_file_id
         transcript_path = stack.settings.data_dir / files["transcript"].filepath
         assert transcript_path.exists()
         assert transcript_path.read_text(encoding="utf-8") == SRT_CONTENT
@@ -432,6 +438,15 @@ class TestTranscriptTristateThroughWorker:
         }
         assert response["result"]["has_transcript"] is True
         assert response["result"]["audio_fallback"] is False
+
+    async def test_english_title_is_not_overridden_by_chinese_description(self, stack):
+        stack.fake.title = "How the ocean works"
+        stack.fake.description = "海洋科普中文介绍"
+        stack.fake.directory = {"captions": [{"language_code": "a.zh"}, {"language_code": "a.en"}]}
+        downloader = stack.manager.downloaders[0]
+        result = await downloader.download_resources(TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp, False, True)
+        assert result.has_transcript is True and result.subtitle_provenance.language == "en"
+        assert [request["language_code"] for request in stack.fake.subtitle_requests] == ["a.en"]
 
     @pytest.mark.parametrize("original_marker", ["url", "track"])
     async def test_rejected_subtitle_falls_back_to_original_audio(self, stack, original_marker):
@@ -452,15 +467,38 @@ class TestTranscriptTristateThroughWorker:
             original,
         ]}
         worker = _make_worker(stack)
+        old_path = stack.tmp / "legacy.m4a"
+        old_path.write_bytes(b"old dub")
+        legacy = await worker.file_service.create_file_record(TEST_VIDEO_ID, FileType.AUDIO, old_path, quality="128")
+        await stack.db.create_task(Task(id="old-audio-task", video_id=TEST_VIDEO_ID, video_url=TEST_VIDEO_URL,
+                                        status=TaskStatus.COMPLETED, audio_file_id=legacy.id))
         final = await _run_task(stack, worker, False, True, "fallback")
+        assert final.audio_file_id and final.audio_file_id != legacy.id and not final.reused_audio
         response = (await worker.task_service.get_task(final.id)).model_dump(mode="json")
         assert response["result"]["has_transcript"] is False
         assert response["result"]["audio_fallback"] is True
         assert response["files"]["transcript"] is None
-        assert response["files"]["audio"] is not None
+        assert response["files"]["audio"]["decision_reason"] == "original_audio_locked"
+        assert response["files"]["audio"]["audio_language"] == "zh-CN"
         assert stack.fake.subtitle_requests == []
         assert [str(request.url) for request in stack.fake.audio_requests] == [original_url]
         _assert_audio_bytes(stack, await _files_for(stack))
+        cached = await worker.task_service.create_task(CreateTaskRequest(
+            video_url=TEST_VIDEO_URL, include_audio=True, include_transcript=False,
+        ))
+        assert cached.cache_hit and final.audio_file_id in cached.files.audio.url
+
+        reopened = Database(stack.db.db_path)
+        await reopened.connect()
+        try:
+            historical = await reopened.get_task("old-audio-task")
+            assert historical.audio_file_id == legacy.id
+            record, path = await FileService(reopened, stack.settings).get_file(historical.audio_file_id)
+            assert record.quality == f"superseded:{legacy.id}" and record.filepath == legacy.filepath
+            assert path.read_bytes() == b"old dub"
+            assert (await reopened.get_file_by_video(TEST_VIDEO_ID, FileType.AUDIO)).id == final.audio_file_id
+        finally:
+            await reopened.disconnect()
 
 
 @pytest.mark.asyncio

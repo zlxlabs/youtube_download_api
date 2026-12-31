@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import yt_dlp
 
 from src.config import Settings
 from src.core.downloader import YtDlpLogger
@@ -13,6 +14,7 @@ from src.downloaders.cdp.downloader import CDPDownloader
 from src.downloaders.circuit_breaker import CircuitBreaker, CircuitState
 from src.downloaders.exceptions import AllDownloadersFailed, DownloaderError
 from src.downloaders.manager import DownloaderManager
+from src.downloaders.ytdlp_downloader import YtdlpDownloader
 
 
 class _CDPDownloaderStub:
@@ -68,6 +70,35 @@ async def test_audio_extraction_options_use_yt_dlp_defaults_and_log_warnings(mon
         opts["logger"].warning("n challenge solving failed")
     warning.assert_called_once()
     assert result.itag == 140
+
+
+@pytest.mark.asyncio
+async def test_regular_ytdlp_download_sends_original_format_to_audio_consumer(tmp_path, monkeypatch):
+    settings = _settings()
+    settings.dry_run = False
+    downloader = YtdlpDownloader(settings)
+    original_url = "https://example.test/source?acont=original"
+    common = {"vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a"}
+    formats = [
+        {**common, "url": "https://example.test/dub?acont=dubbed-auto", "format_id": "dub",
+         "language": "en", "language_preference": 10, "abr": 128},
+        {**common, "url": original_url, "format_id": "source", "language": "cmn", "abr": 96},
+    ]
+    downloaded = []
+
+    def extract(ydl, url, download):
+        return ydl.process_ie_result({"id": "sample", "title": "Video", "formats": formats}, download=download)
+
+    def process_audio(ydl, info):
+        downloaded.append(info["url"])
+        Path(ydl.prepare_filename(info)).write_bytes(info["url"].encode())
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", extract)
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "process_info", process_audio)
+    result = await downloader.download_resources("https://example.test/video", "sample", tmp_path, True, False)
+    assert downloaded == [original_url]
+    assert result.audio_path.read_bytes() == original_url.encode()
+    assert result.video_metadata.audio_language == "cmn"
 
 
 @pytest.mark.asyncio

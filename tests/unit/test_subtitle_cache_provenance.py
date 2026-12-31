@@ -73,8 +73,33 @@ async def test_new_task_cache_admission(test_db, test_settings, file_service, po
     assert (test_settings.data_dir / record.filepath).read_bytes() == b"captions"
 
 
+@pytest.mark.parametrize(("source", "reason", "reuse"), [
+    ("auto", None, False),
+    ("auto", "original_audio_locked", True),
+    ("manual", None, True),
+])
 @pytest.mark.asyncio
-async def test_refresh_with_a_nonnull_unique_key_retains_file_id(test_db, file_service, tmp_path):
+async def test_new_audio_task_reuses_only_manual_or_locked_audio(test_db, test_settings, file_service, source, reason, reuse):
+    video_id = "dQw4w9WgXcQ"
+    await test_db.get_or_create_video_resource(video_id)
+    path = test_settings.data_dir / "old.m4a"
+    path.write_bytes(b"audio")
+    record = await file_service.create_file_record(video_id, FileType.AUDIO, path, quality="128",
+                                                   upload_source=source, decision_reason=reason)
+    tasks = TaskService(test_db, test_settings, file_service)
+    response = await tasks.create_task(CreateTaskRequest(
+        video_url=f"https://www.youtube.com/watch?v={video_id}", include_transcript=False,
+    ))
+    assert response.cache_hit is reuse
+    assert (response.status.value == "completed") is reuse
+    if reuse:
+        assert record.id in response.files.audio.url
+    else:
+        assert (await test_db.get_task(response.task_id)).audio_file_id is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_with_a_nonnull_unique_key_preserves_historical_content(test_db, file_service, tmp_path):
     video_id = "dQw4w9WgXcQ"
     await test_db.get_or_create_video_resource(video_id)
     old = tmp_path / "old.vtt"
@@ -86,8 +111,14 @@ async def test_refresh_with_a_nonnull_unique_key_retains_file_id(test_db, file_s
         video_id, FileType.TRANSCRIPT, new, quality="source",
         subtitle_provenance=SubtitleProvenance("en", False, "en-US", "audio_language_match"),
     )
-    assert refreshed.id == legacy.id
-    stored, = await test_db.get_files_by_video(video_id)
-    assert stored.id == legacy.id and stored.format == "srt"
+    assert refreshed.id != legacy.id
+    stored, archived = await test_db.get_files_by_video(video_id)
+    assert stored.id == refreshed.id and stored.format == "srt"
     assert (stored.language, stored.is_auto, stored.audio_language) == ("en", False, "en-US")
     assert (file_service.data_dir / stored.filepath).read_bytes() == b"replacement"
+    assert archived.id == legacy.id and archived.quality == f"superseded:{legacy.id}"
+    old_record, old_file = await file_service.get_file(legacy.id)
+    assert old_record.filepath == legacy.filepath and old_record.format == "vtt"
+    assert old_record.is_auto is old_record.audio_language is old_record.decision_reason is None
+    assert old_file.read_bytes() == b"old"
+    assert (await file_service.get_all_files_for_video(video_id, for_reuse=True))["transcript"].id == refreshed.id

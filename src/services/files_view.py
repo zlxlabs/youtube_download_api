@@ -25,6 +25,8 @@ def build_files_response(
             url=audio_url(audio_file),
             size=audio_file.size,
             format=audio_file.format,
+            audio_language=audio_file.audio_language,
+            decision_reason=audio_file.decision_reason,
             bitrate=(
                 int(audio_file.quality.strip())
                 if audio_file.quality and audio_file.quality.strip().isdecimal()

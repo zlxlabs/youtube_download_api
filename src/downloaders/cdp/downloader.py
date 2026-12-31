@@ -345,8 +345,7 @@ class CDPDownloader(BaseDownloader):
                 has_transcript = False if include_transcript else None
                 selection = admit_subtitle(
                     extracted_info.subtitles, audio_language=audio_language,
-                    title=extracted_info.title, description=extracted_info.description,
-                    policy=self.settings.subtitle_policy,
+                    title=extracted_info.title, policy=self.settings.subtitle_policy,
                 ) if include_transcript else None
                 if selection is not None:
                     best_subtitle, provenance = selection

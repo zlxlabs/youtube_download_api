@@ -1,4 +1,9 @@
-"""Original-audio evidence and transcript admission shared by YouTube adapters."""
+"""Original-audio evidence and transcript admission shared by YouTube adapters.
+
+Without independent audio-language evidence, title_conflict_guard admits an
+English track only from an unambiguously English, non-mixed-script title.
+Set SUBTITLE_POLICY=manual_only to disable automatic captions entirely.
+"""
 
 import re
 from dataclasses import dataclass
@@ -38,23 +43,23 @@ def language_family(language: str | None) -> str | None:
     return "zh" if family == "cmn" else family
 
 
-def infer_script_language(title: str, description: str = "") -> str | None:
+def infer_script_language(title: str) -> str | None:
     if re.fullmatch(r"youtube_[\w-]+", title):
         return None
-    for text in (title, description if re.search(r"[A-Za-z]", title) else ""):
-        if re.search(r"[\u3041-\u30fa\uff66-\uff9f]", text):
-            return "ja"
-        if re.search(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]", text):
-            return "ko"
-        if re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", text):
-            return "zh"
+    han = re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", title)
+    if han and re.search(r"[A-Za-z]{3,}", title):
+        return None
+    if re.search(r"[\u3041-\u30fa\uff66-\uff9f]", title):
+        return "ja"
+    if re.search(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]", title):
+        return "ko"
+    if han:
+        return "han"
     # Latin script alone cannot distinguish English from other Latin languages.
     words = re.findall(r"\b[A-Za-z]+\b", title.lower())
     english_markers = {"and", "english", "hello", "how", "the", "this", "what", "why", "with", "your"}
     if title.isascii() and len(words) >= 2 and english_markers.intersection(words):
         return "en"
-    if re.search(r"[A-Za-z\u00c0-\u024f]", title):
-        return "latin"
     return None
 
 
@@ -80,42 +85,36 @@ def ytdlp_subtitle_tracks(info: dict[str, Any]) -> Iterable[SubtitleTrack]:
 
 def choose_subtitle(
     tracks: Iterable[SubtitleTrack], *, audio_language: str | None = None,
-    title: str = "", description: str = "", policy: str = "original_only",
+    title: str = "", policy: str = "original_only",
 ) -> tuple[SubtitleTrack, SubtitleProvenance] | None:
     """Return an admitted track and the evidence used, without I/O."""
     audio_family = language_family(audio_language)
-    inferred = None if audio_family else infer_script_language(title, description)
-    target = audio_family or (None if inferred == "latin" else inferred)
-    latin = inferred in {"en", "latin"}
+    target = audio_family or infer_script_language(title)
+    if target is None:
+        return None
+    families = {"zh", "yue"} if not audio_family and target == "han" else {target}
     candidates = []
     for track in tracks:
         language = subtitle_language(track.lang)
         family = language_family(language)
-        if not family or track.is_translated or is_translated_track({}, track.url):
+        if family not in families or track.is_translated or is_translated_track({}, track.url):
             continue
-        if track.is_auto and (policy == "manual_only" or family != target):
-            continue
-        if family != target:
-            if audio_family or (inferred and not latin) or (latin and family in {"zh", "yue", "ja", "ko"}):
-                continue
         candidates.append((track, language, family))
-    if not candidates:
+    # Han alone cannot distinguish Cantonese from Mandarin when both are listed.
+    if len({entry[2] for entry in candidates}) != 1:
         return None
-    matches = [entry for entry in candidates if entry[2] == target]
-    pool = matches or candidates
-    if len({entry[2] for entry in pool}) != 1:
+    track, language, _ = min(candidates, key=lambda entry: entry[0].is_auto)
+    if policy == "manual_only" and track.is_auto:
         return None
-    track, language, _ = min(pool, key=lambda entry: entry[0].is_auto)
-    reason = "audio_language_match" if audio_family else "script_language_match" if matches else "manual_unambiguous"
-    return track, SubtitleProvenance(language, track.is_auto, audio_language, reason)
+    reason = "audio_language_match" if audio_family else "script_language_match"
+    return track, SubtitleProvenance(language, track.is_auto, audio_language if audio_family else None, reason)
 
 
 def admit_subtitle(
     tracks: Iterable[SubtitleTrack], *, audio_language: str | None, title: str,
-    description: str, policy: str,
+    policy: str,
 ) -> tuple[SubtitleTrack, SubtitleProvenance] | None:
-    selection = choose_subtitle(tracks, audio_language=audio_language, title=title,
-                                description=description, policy=policy)
+    selection = choose_subtitle(tracks, audio_language=audio_language, title=title, policy=policy)
     if selection is None:
         logger.info(f"SUBTITLE-REJECTED: no admissible track (policy={policy}, audio_language={audio_language})")
     return selection
@@ -166,7 +165,9 @@ def ytdlp_audio_language(info: dict[str, Any]) -> str | None:
     return None
 
 
-def select_ytdlp_audio(context: dict[str, Any]) -> Iterable[dict[str, Any]]:
+def select_ytdlp_audio(
+    context: dict[str, Any], *, audio_quality: int | None = None,
+) -> Iterable[dict[str, Any]]:
     """yt-dlp format callback; keep its quality ordering within the original track."""
     candidates = []
     for fmt in reversed(context["formats"]):
@@ -175,6 +176,9 @@ def select_ytdlp_audio(context: dict[str, Any]) -> Iterable[dict[str, Any]]:
         rank = original_audio_rank(fmt)
         if rank >= 0:
             direct = fmt.get("protocol") not in {"http_dash_segments", "m3u8", "m3u8_native"}
-            candidates.append((rank, _audio_preference(fmt), direct, fmt))
+            m4a = audio_quality is not None and fmt.get("ext") == "m4a"
+            abr = fmt.get("abr")
+            within_budget = m4a and isinstance(abr, (int, float)) and audio_quality is not None and abr <= audio_quality
+            candidates.append(((rank, direct, _audio_preference(fmt), within_budget, m4a), fmt))
     if candidates:
-        yield max(candidates, key=lambda item: item[:3])[3]
+        yield max(candidates, key=lambda item: item[0])[1]

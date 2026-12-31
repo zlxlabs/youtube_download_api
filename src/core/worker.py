@@ -906,6 +906,8 @@ class DownloadWorker:
                         source_path=result.audio_path,
                         quality=str(self.settings.audio_quality),
                         video_title=video_info.title,
+                        audio_language=result.video_metadata.audio_language or video_info.audio_language,
+                        decision_reason="original_audio_locked",
                     )
                     audio_file_id = audio_file.id
                     audio_downloader = None if reused_audio else result.downloader

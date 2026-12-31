@@ -67,6 +67,9 @@ class FileService:
         upload_source: Optional[str] = None,
         original_format: Optional[str] = None,
         subtitle_provenance: SubtitleProvenance | None = None,
+        *,
+        audio_language: str | None = None,
+        decision_reason: str | None = None,
     ) -> FileRecord:
         """
         Create a file record and move file to storage.
@@ -150,8 +153,8 @@ class FileService:
             quality=quality,
             language=subtitle_provenance.language if subtitle_provenance else language,
             is_auto=subtitle_provenance.is_auto if subtitle_provenance else None,
-            audio_language=subtitle_provenance.audio_language if subtitle_provenance else None,
-            decision_reason=subtitle_provenance.decision_reason if subtitle_provenance else None,
+            audio_language=subtitle_provenance.audio_language if subtitle_provenance else audio_language,
+            decision_reason=subtitle_provenance.decision_reason if subtitle_provenance else decision_reason,
             upload_source=upload_source or "auto",
             original_format=original_format,
             created_at=now,
@@ -194,13 +197,18 @@ class FileService:
         video_title: Optional[str] = None,
         upload_source: Optional[str] = None,
         original_format: Optional[str] = None,
+        *,
+        audio_language: str | None = None,
+        decision_reason: str | None = None,
     ) -> tuple[FileRecord, bool]:
         try:
             return await self.create_file_record(
                 video_id, file_type, source_path, quality, language, video_title,
-                upload_source, original_format,
+                upload_source, original_format, audio_language=audio_language, decision_reason=decision_reason,
             ), False
         except AssetAlreadyExistsError as error:
+            if decision_reason and not self.is_reusable_file(error.existing):
+                raise
             return error.existing, True
 
     async def get_file(self, file_id: str) -> Optional[tuple[FileRecord, Path]]:
@@ -281,12 +289,15 @@ class FileService:
 
         return record
 
-    def is_reusable_transcript(self, record: FileRecord) -> bool:
-        return record.file_type == FileType.TRANSCRIPT and (
-            record.upload_source == "manual"
-            or (record.decision_reason is not None and (
-                self.settings.subtitle_policy != "manual_only" or record.is_auto is False
-            ))
+    def is_reusable_file(self, record: FileRecord) -> bool:
+        if record.quality == f"superseded:{record.id}":
+            return False
+        if record.upload_source == "manual":
+            return True
+        return record.decision_reason is not None and (
+            record.file_type != FileType.TRANSCRIPT
+            or self.settings.subtitle_policy != "manual_only"
+            or record.is_auto is False
         )
 
     async def get_all_files_for_video(
@@ -312,7 +323,7 @@ class FileService:
         files = await self.db.get_files_by_video(video_id)
 
         for record in files:
-            if for_reuse and record.file_type == FileType.TRANSCRIPT and not self.is_reusable_transcript(record):
+            if record.quality == f"superseded:{record.id}" or (for_reuse and not self.is_reusable_file(record)):
                 continue
             file_path = self.data_dir / record.filepath
             if not file_path.exists():
@@ -320,10 +331,8 @@ class FileService:
                 await self.db.delete_file(record.id)
                 continue
 
-            if record.file_type == FileType.AUDIO:
-                result["audio"] = record
-            elif record.file_type == FileType.TRANSCRIPT:
-                result["transcript"] = record
+            if result[record.file_type.value] is None:
+                result[record.file_type.value] = record
 
         return result
 

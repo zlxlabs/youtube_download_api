@@ -75,7 +75,7 @@ async def build_task_result(task: Task, file_service: Optional[FileService]) -> 
     if not has_transcript and task.reused_audio and not task.include_transcript and file_service is not None:
         records = await file_service.db.get_files_by_video(task.video_id)
         has_transcript = any(
-            file_service.is_reusable_transcript(record)
+            record.file_type == FileType.TRANSCRIPT and file_service.is_reusable_file(record)
             and (file_service.data_dir / record.filepath).exists()
             for record in records
         )

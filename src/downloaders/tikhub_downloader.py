@@ -405,7 +405,7 @@ class TikHubDownloader(BaseDownloader):
             ))
         return admit_subtitle(
             tracks, audio_language=metadata.audio_language, title=metadata.title or "",
-            description=metadata.description or "", policy=self.settings.subtitle_policy,
+            policy=self.settings.subtitle_policy,
         )
 
     def _build_media_headers(self) -> dict[str, str]:

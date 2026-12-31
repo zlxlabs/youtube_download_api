@@ -21,7 +21,7 @@ async def test_migration_sorts_datetime_and_null_created_at(tmp_path: Path) -> N
     db = Database(tmp_path / "db.sqlite")
     await db.connect()
     try:
-        await db.execute("DROP INDEX ux_files_video_audio")
+        await db.execute("DROP INDEX ux_files_active_audio")
         await _add_audio(
             db, "dated", "mixed-created-at", "128", "auto",
             datetime(2025, 1, 1, tzinfo=timezone.utc), "dated.m4a",
@@ -43,7 +43,7 @@ async def test_migration_prefers_physical_then_manual_then_latest(tmp_path: Path
     db = Database(tmp_path / "db.sqlite")
     await db.connect()
     try:
-        await db.execute("DROP INDEX ux_files_video_audio")
+        await db.execute("DROP INDEX ux_files_active_audio")
         (tmp_path / "present.m4a").write_bytes(b"audio")
         await _add_audio(db, "missing-manual", "physical", "128", "manual", "2025-01-01", "missing.m4a")
         await _add_audio(db, "physical-auto", "physical", "256", "auto", "2020-01-01", "present.m4a")
