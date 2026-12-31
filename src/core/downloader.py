@@ -138,6 +138,7 @@ class DownloadResult:
     audio_path: Optional[Path] = None  # May be None for transcript_only mode
     transcript_path: Optional[Path] = None
     has_transcript: Optional[bool] = None  # None: 探测或获取未成功
+    transcript_rejected_by_policy: bool = False
     subtitle_provenance: SubtitleProvenance | None = None
 
 
@@ -148,6 +149,7 @@ class TranscriptOnlyResult:
     video_info: VideoInfo
     has_transcript: bool  # Whether video has available transcript
     transcript_path: Optional[Path] = None  # Path to subtitle file if fetched
+    transcript_rejected_by_policy: bool = False
     subtitle_provenance: SubtitleProvenance | None = None
 
 
@@ -432,11 +434,12 @@ class YouTubeDownloader:
             # Step 2: Fetch subtitle via TikHub API (non-blocking, failure doesn't affect audio)
             has_transcript: Optional[bool]
             provenance = None
+            rejected_by_policy = False
             audio_result.video_info.audio_language = (
                 audio_result.video_info.audio_language or audio_language
             )
             try:
-                transcript_path, provenance = await self._fetch_subtitle_via_tikhub(
+                transcript_path, provenance, rejected_by_policy = await self._fetch_subtitle_via_tikhub(
                     audio_result.raw_info, output_dir, audio_result.video_id,
                     audio_result.video_info.audio_language,
                 )
@@ -445,6 +448,7 @@ class YouTubeDownloader:
                 logger.warning(f"Failed to fetch subtitle via TikHub: {e}")
                 transcript_path = None
                 has_transcript = None
+                rejected_by_policy = False
 
             logger.info(f"Download completed: {audio_result.video_id}")
             logger.info(f"Audio: {audio_result.audio_path}")
@@ -455,6 +459,7 @@ class YouTubeDownloader:
                 audio_path=audio_result.audio_path,
                 transcript_path=transcript_path,
                 has_transcript=has_transcript,
+                transcript_rejected_by_policy=rejected_by_policy,
                 subtitle_provenance=provenance,
             )
 
@@ -490,19 +495,20 @@ class YouTubeDownloader:
         output_dir: Path,
         video_id: str,
         audio_language: str | None = None,
-    ) -> tuple[Path | None, SubtitleProvenance | None]:
-        """Fetch only an admitted track, using the upstream TikHub language code."""
+    ) -> tuple[Path | None, SubtitleProvenance | None, bool]:
+        """Fetch only an admitted track; the bool flags a non-empty catalog refused by policy."""
+        tracks = list(ytdlp_subtitle_tracks(raw_info))
         selection = admit_subtitle(
-            ytdlp_subtitle_tracks(raw_info), audio_language=ytdlp_audio_language(raw_info) or audio_language,
+            tracks, audio_language=ytdlp_audio_language(raw_info) or audio_language,
             title=raw_info.get("title") or "", policy=self.settings.subtitle_policy,
         )
         if selection is None:
-            return None, None
+            return None, None, bool(tracks)
         _, provenance = selection
         language_code = f"a.{provenance.language}" if provenance.is_auto else provenance.language
         output_path = output_dir / f"{video_id}.{language_code}.srt"
         await self._tikhub_service.fetch_subtitle(video_id, language_code, output_path)
-        return output_path, provenance
+        return output_path, provenance, False
 
     async def extract_transcript_only(
         self,
@@ -563,7 +569,7 @@ class YouTubeDownloader:
                 raise DownloadCancelledError("Extraction cancelled after info extraction")
 
             info_result.video_info.audio_language = info_result.video_info.audio_language or audio_language
-            transcript_path, provenance = await self._fetch_subtitle_via_tikhub(
+            transcript_path, provenance, rejected_by_policy = await self._fetch_subtitle_via_tikhub(
                 info_result.raw_info, output_dir, info_result.video_id,
                 info_result.video_info.audio_language,
             )
@@ -574,6 +580,7 @@ class YouTubeDownloader:
             return TranscriptOnlyResult(
                 video_info=info_result.video_info,
                 has_transcript=bool(transcript_path),
+                transcript_rejected_by_policy=rejected_by_policy,
                 transcript_path=transcript_path,
                 subtitle_provenance=provenance,
             )

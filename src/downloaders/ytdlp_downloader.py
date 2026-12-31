@@ -139,6 +139,7 @@ class YtdlpDownloader(BaseDownloader):
                     audio_path=result.audio_path,
                     transcript_path=result.transcript_path,
                     has_transcript=result.has_transcript,
+                    transcript_rejected_by_policy=result.transcript_rejected_by_policy,
                     subtitle_provenance=result.subtitle_provenance,
                 )
 
@@ -160,6 +161,7 @@ class YtdlpDownloader(BaseDownloader):
                     audio_path=None,
                     transcript_path=transcript_result.transcript_path,
                     has_transcript=transcript_result.has_transcript,
+                    transcript_rejected_by_policy=transcript_result.transcript_rejected_by_policy,
                     subtitle_provenance=transcript_result.subtitle_provenance,
                 )
 
@@ -237,6 +239,7 @@ class YtdlpDownloader(BaseDownloader):
                 audio_path=audio_path,
                 transcript_path=transcript_path,
                 has_transcript=result.has_transcript,
+                transcript_rejected_by_policy=result.transcript_rejected_by_policy,
                 subtitle_provenance=result.subtitle_provenance,
             )
 
@@ -292,6 +295,7 @@ class YtdlpDownloader(BaseDownloader):
                     audio_path=None,
                     transcript_path=transcript_path,
                     has_transcript=transcript_result.has_transcript,
+                    transcript_rejected_by_policy=transcript_result.transcript_rejected_by_policy,
                     subtitle_provenance=transcript_result.subtitle_provenance,
                     audio_error=audio_error,
                     audio_error_code=audio_error_code,

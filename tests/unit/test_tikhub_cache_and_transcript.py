@@ -54,7 +54,7 @@ class FakeTikHubAPI:
     description: str = "fixture"
     directory: dict = field(default_factory=lambda: {
         "video_id": TEST_VIDEO_ID,
-        "captions": [{"language_code": "en", "language_name": "English"}],
+        "captions": [{"language_code": "en", "language_name": "English", "is_auto": False}],
     })
     streams: dict = field(default_factory=lambda: {
         "adaptive_formats": [{"itag": 140, "url": AUDIO_URL, "has_signature": False}],
@@ -399,7 +399,9 @@ class TestTranscriptTristateThroughWorker:
 
     @pytest.mark.parametrize("language", ["zh-Hans", "zh-CN", "zh-TW"])
     async def test_subtitle_200_confirms_present_and_writes_file(self, stack, language):
-        stack.fake.directory["captions"].extend([{"language_code": "a.en"}, {"language_code": language}])
+        stack.fake.directory["captions"].extend([
+            {"language_code": "a.en"}, {"language_code": language, "is_auto": False},
+        ])
         await stack.manager._save_metadata_to_db(TEST_VIDEO_ID, {
             "title": "An English title", "audio_language": "cmn", "live_broadcast_content": "none",
         })
@@ -439,15 +441,17 @@ class TestTranscriptTristateThroughWorker:
 
     async def test_english_title_is_not_overridden_by_chinese_description(self, stack):
         # Description is intentionally unread; a localized blurb must not relabel the title.
+        # Both tracks are explicitly manual: title evidence never admits unmarked or automatic ones.
         stack.fake.title = "How the ocean works"
         stack.fake.description = "海洋科普中文介绍"
-        stack.fake.directory = {"captions": [{"language_code": "zh"}, {"language_code": "en"}]}
+        manual = {"is_auto": False}
+        stack.fake.directory = {"captions": [{"language_code": "zh", **manual}, {"language_code": "en", **manual}]}
         downloader = stack.manager.downloaders[0]
         result = await downloader.download_resources(TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp, False, True)
         assert result.has_transcript is True and result.subtitle_provenance.language == "en"
         assert [request["language_code"] for request in stack.fake.subtitle_requests] == ["en"]
 
-    async def test_rejected_subtitle_falls_back_to_audio(self, stack):
+    async def test_rejected_subtitle_falls_back_to_audio_without_confirming_absence(self, stack):
         await stack.manager._save_metadata_to_db(TEST_VIDEO_ID, {
             "title": "普通话访谈", "audio_language": "zh-CN", "live_broadcast_content": "none",
         })
@@ -464,6 +468,46 @@ class TestTranscriptTristateThroughWorker:
         assert response["files"]["transcript"] is None
         assert stack.fake.subtitle_requests == []
         _assert_audio_bytes(stack, await _files_for(stack))
+        # The catalog exists and was refused by policy: absence must stay unconfirmed.
+        resource = await stack.db.get_video_resource(TEST_VIDEO_ID)
+        assert resource is not None and resource.has_native_transcript is None
+        result = await stack.manager.downloaders[0].download_resources(
+            TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp / "rejected", False, True,
+        )
+        assert (result.has_transcript, result.transcript_rejected_by_policy) == (False, True)
+        assert result.transcript_path is None
+
+    @pytest.mark.parametrize(("audio_language", "policy", "flags", "admitted", "is_auto"), [
+        # Unknown origin is never manual: title fallback and manual_only both refuse it.
+        (None, "original_only", {}, False, None),
+        (None, "manual_only", {}, False, None),
+        ("en", "manual_only", {}, False, None),
+        # Independent audio language under original_only may still use it, recorded as automatic.
+        ("en", "original_only", {}, True, True),
+        # Explicit manual evidence is admitted everywhere.
+        (None, "original_only", {"is_auto": False}, True, False),
+        (None, "manual_only", {"isAuto": False}, True, False),
+        ("en", "manual_only", {"is_auto_generated": False}, True, False),
+        (None, "original_only", {"kind": "MANUAL"}, True, False),
+        # An automatic marker wins over a contradictory manual-looking flag.
+        ("en", "original_only", {"kind": "asr", "is_auto": False}, True, True),
+    ])
+    async def test_unmarked_caption_is_not_treated_as_manual(
+        self, stack, audio_language, policy, flags, admitted, is_auto,
+    ):
+        stack.settings.subtitle_policy = policy
+        # The manager hands the cached independent audio language to the downloader.
+        await stack.manager._save_metadata_to_db(TEST_VIDEO_ID, {
+            "title": "This Fixture Video", "audio_language": audio_language, "live_broadcast_content": "none",
+        })
+        stack.fake.directory = {"captions": [{"language_code": "en", "language_name": "English", **flags}]}
+        result = await stack.manager.download_with_fallback(
+            TEST_VIDEO_URL, TEST_VIDEO_ID, stack.tmp, False, True,
+        )
+        assert (result.has_transcript, result.transcript_rejected_by_policy) == (admitted, not admitted)
+        assert bool(stack.fake.subtitle_requests) is admitted
+        if admitted:
+            assert result.subtitle_provenance.is_auto is is_auto
 
 
 @pytest.mark.asyncio
@@ -563,7 +607,7 @@ async def test_service_and_ytdlp_fetch_known_language_without_probe(stack, monke
         await TikHubService(stack.settings).fetch_subtitle(TEST_VIDEO_ID, "en", path)
     else:
         downloader = YouTubeDownloader(stack.settings)
-        path, provenance = await downloader._fetch_subtitle_via_tikhub({
+        path, provenance, _ = await downloader._fetch_subtitle_via_tikhub({
             "formats": [{"language": "en", "language_preference": 0, "acodec": "opus"}],
             "automatic_captions": {
                 "zh-Hans": [{"url": "https://www.youtube.com/api/timedtext?lang=en&tlang=zh-Hans"}],

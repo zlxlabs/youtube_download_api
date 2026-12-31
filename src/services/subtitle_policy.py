@@ -1,4 +1,15 @@
-"""Original-audio evidence and transcript admission for YouTube adapters."""
+"""Original-audio evidence and transcript admission for YouTube adapters.
+
+Contract (approved product decision):
+- With an independent ``audio_language``, ``original_only`` prefers a manual track over an
+  automatic one in the same language family; ``manual_only`` refuses every automatic track.
+- Without an independent ``audio_language`` the title fallback (title only, never the
+  description) admits only a track explicitly proven to be manual. Automatic tracks and
+  tracks of unknown origin are never admitted on title evidence alone, and titles that mix
+  scripts (CJK + Latin, kana + hangul) or carry translation words are refused outright.
+- A track is "proven manual" only through an explicit non-automatic marker; absence of an
+  automatic marker is not proof.
+"""
 
 import re
 import unicodedata
@@ -112,6 +123,13 @@ def choose_subtitle(
     tracks: Iterable[SubtitleTrack], *, audio_language: str | None = None,
     title: object = None, policy: str = "original_only",
 ) -> tuple[SubtitleTrack, SubtitleProvenance] | None:
+    """Return the admitted original-language track with its evidence, or None.
+
+    Title fallback applies only when ``audio_language`` has no valid language family. It is
+    an approved product contract that this fallback admits solely ``is_auto=False`` tracks:
+    automatic or unknown-origin tracks are rejected because a title's script does not prove
+    the audio language. Titles with mixed scripts or translation words are rejected.
+    """
     audio_family = language_family(audio_language)
     target = audio_family or infer_script_language(title)
     if target is None:

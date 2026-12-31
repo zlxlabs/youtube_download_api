@@ -282,6 +282,8 @@ async def test_ytdlp_rejects_dub_and_retranslation_then_worker_delivers_audio(st
     assert response['result']['audio_fallback'] is True
     assert response['result']['has_transcript'] is False
     assert response['video_info'].get('audio_language') is None
+    # yt-dlp path: a refused catalog leaves native-transcript presence unconfirmed.
+    assert (await worker.db.get_video_resource(VIDEO)).has_native_transcript is None
 
 
 @pytest.mark.asyncio

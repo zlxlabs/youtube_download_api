@@ -847,8 +847,10 @@ class Database:
                 SELECT * FROM files WHERE file_type = 'audio' AND is_superseded = 0
                 ORDER BY video_id, created_at DESC, id DESC
             """)
-            # Keep the former winner precedence without deleting files or redirecting tasks.
+            # Keep the former winner precedence without deleting files. Tasks pointing to an
+            # archived copy whose file is gone are redirected to the surviving keeper (below).
             keepers: dict[str, tuple[tuple[bool, bool], str]] = {}
+            archived: list[tuple[str, str]] = []
             for row in rows:
                 video_id = row["video_id"]
                 rank = (
@@ -865,6 +867,21 @@ class Database:
                     keepers[video_id] = (rank, row["id"])
                     archived_id = old_id
                 await self.execute("UPDATE files SET is_superseded = 1 WHERE id = ?", (archived_id,))
+                archived.append((archived_id, video_id))
+            # Second pass: keepers are final now, so every redirect targets the surviving row.
+            # An intact historical copy keeps its task reference and bitrate untouched.
+            if self.data_dir:
+                for archived_id, video_id in archived:
+                    archived_path = await self._fetchone("SELECT filepath FROM files WHERE id = ?", (archived_id,))
+                    keeper_path = await self._fetchone(
+                        "SELECT filepath FROM files WHERE id = ?", (keepers[video_id][1],)
+                    )
+                    assert archived_path is not None and keeper_path is not None
+                    if not (self.data_dir / archived_path["filepath"]).is_file() \
+                            and (self.data_dir / keeper_path["filepath"]).is_file():
+                        await self.execute(
+                            "UPDATE tasks SET audio_file_id = ? WHERE audio_file_id = ?", (keepers[video_id][1], archived_id)
+                        )
         await self.execute("DROP INDEX IF EXISTS ux_files_video_audio")
         await self.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_files_active_audio ON files(video_id) "

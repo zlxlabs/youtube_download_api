@@ -76,6 +76,9 @@ class DownloaderResult:
 
     # 字幕存在性三态：True=确认有字幕，False=完整探测且字幕列表为空，None=未探测或探测/下载失败
     has_transcript: Optional[bool] = None
+    # True only when a non-empty caption catalog was refused by the admission policy; the
+    # caller must keep has_native_transcript unknown instead of persisting False.
+    transcript_rejected_by_policy: bool = False
     subtitle_provenance: SubtitleProvenance | None = None
 
     # 部分成功支持

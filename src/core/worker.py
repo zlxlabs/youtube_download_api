@@ -885,10 +885,12 @@ class DownloadWorker:
                 )
 
                 # 仅在本次真正探测字幕时写入三态；纯音频/未探测不得覆写。
+                # A catalog refused by policy is not evidence that the video lacks captions.
                 await self._update_video_resource(
                     task.video_id,
                     video_info,
-                    first_result.has_transcript if need_transcript else None,
+                    None if first_result.transcript_rejected_by_policy else first_result.has_transcript
+                    if need_transcript else None,
                 )
 
                 # Process audio file
@@ -984,7 +986,9 @@ class DownloadWorker:
                     await self._update_video_resource(
                         task.video_id,
                         video_info,
-                        has_native_transcript=first_result.has_transcript,
+                        has_native_transcript=(
+                            None if first_result.transcript_rejected_by_policy else first_result.has_transcript
+                        ),
                     )
 
                     logger.info(

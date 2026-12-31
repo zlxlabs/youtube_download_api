@@ -144,13 +144,14 @@ class TikHubDownloader(BaseDownloader):
             transcript_path = None
             provenance = None
             has_transcript = None
+            transcript_rejected_by_policy = False
             transcript_error: Optional[str] = None
             transcript_error_code: Optional[str] = None
             partial_success = False
             if include_transcript:
                 try:
                     directory = await self._fetch_video_data(video_id, "transcript_list")
-                    selection = self._select_subtitle(directory, video_metadata)
+                    selection, transcript_rejected_by_policy = self._select_subtitle(directory, video_metadata)
                     if selection is None:
                         has_transcript = False
                     else:
@@ -185,6 +186,7 @@ class TikHubDownloader(BaseDownloader):
                 audio_path=audio_path,
                 transcript_path=transcript_path,
                 has_transcript=has_transcript,
+                transcript_rejected_by_policy=transcript_rejected_by_policy,
                 subtitle_provenance=provenance if transcript_path else None,
                 partial_success=partial_success,
                 transcript_error=transcript_error,
@@ -386,19 +388,28 @@ class TikHubDownloader(BaseDownloader):
 
     def _select_subtitle(
         self, video_data: dict[str, Any], metadata: VideoMetadata,
-    ) -> tuple[SubtitleTrack, SubtitleProvenance] | None:
+    ) -> tuple[tuple[SubtitleTrack, SubtitleProvenance] | None, bool]:
+        """Return the admitted track and whether a non-empty catalog was refused by policy."""
         tracks = []
         for entry in video_data["captions"]:
             code = entry["language_code"]
             url = entry.get("base_url") or entry.get("baseUrl") or entry.get("url") or ""
+            # Unknown origin is not proof of a manual track: only explicit non-automatic
+            # evidence may yield is_auto=False.
+            explicit_manual = (
+                entry.get("is_auto") is False or entry.get("isAuto") is False
+                or entry.get("is_auto_generated") is False
+                or str(entry.get("kind") or "").lower() == "manual"
+            )
             tracks.append(SubtitleTrack(
-                code, url, is_auto=is_automatic_track(code, entry, url),
+                code, url, is_auto=is_automatic_track(code, entry, url) or not explicit_manual,
                 is_translated=is_translated_track(entry, url),
             ))
-        return admit_subtitle(
+        selection = admit_subtitle(
             tracks, audio_language=metadata.audio_language, title=metadata.title or "",
             policy=self.settings.subtitle_policy,
         )
+        return selection, selection is None and bool(tracks)
 
     def _build_media_headers(self) -> dict[str, str]:
         """构建媒体下载请求头，模拟浏览器以提高稳定性。"""
