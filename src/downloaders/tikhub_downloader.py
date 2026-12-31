@@ -22,7 +22,8 @@ from src.downloaders.exceptions import DownloaderError, DownloaderNotAvailable
 from src.downloaders.models import DownloaderResult, DownloaderType, VideoMetadata
 from src.services.subtitle_policy import (
     SubtitleProvenance, SubtitleTrack, admit_subtitle, audio_lock_reason, catalog_audio_rank,
-    is_automatic_track, is_translated_track, language_family, original_audio_identities,
+    _AUDIO_METADATA_FIELDS, audio_track_identity, is_automatic_track, is_direct_audio_format,
+    is_translated_track, language_family, original_audio_identities, original_audio_rank,
 )
 from src.services.tikhub_service import (
     CAPTIONS, TikHubError, fetch_caption_content, request_web_v2,
@@ -362,8 +363,12 @@ class TikHubDownloader(BaseDownloader):
         for stream in formats:
             mime = str(stream.get("mime_type") or stream.get("mimeType") or "").split(";", 1)[0].lower()
             preferred_itag = stream.get("itag") in (140, "140")
+            codec = stream.get("acodec")
             if mime.startswith("video/") or not (
                 mime.startswith("audio/") or preferred_itag or "audioTrack" in stream or "audio_track" in stream
+                or any(stream.get(field) not in (None, "") for field in _AUDIO_METADATA_FIELDS)
+                or codec not in (None, "", "none") or original_audio_rank(stream) != 0
+                or audio_track_identity(stream) is not None
             ):
                 continue
             audio_rows.append((stream, mime, preferred_itag))
@@ -375,6 +380,8 @@ class TikHubDownloader(BaseDownloader):
             if not isinstance(url, str) or not url.strip():
                 continue
             if mime not in ("audio/mp4", "audio/webm") and not (not mime and preferred_itag):
+                continue
+            if not is_direct_audio_format(stream):
                 continue
             rank = catalog_audio_rank(stream, originals)
             if rank < 0 or (originals and rank == 0):

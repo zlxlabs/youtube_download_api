@@ -9,7 +9,8 @@ from src.config import Settings
 from src.services.subtitle_policy import (
     SubtitleTrack, admit_subtitle, audio_lock_reason, audio_track_identity, choose_subtitle,
     infer_script_language, language_family, original_audio_rank, select_ytdlp_audio,
-    ytdlp_audio_decision, ytdlp_audio_language, ytdlp_subtitle_tracks,
+    catalog_audio_rank, original_audio_identities, ytdlp_audio_decision, ytdlp_audio_language,
+    ytdlp_subtitle_tracks,
 )
 from src.utils.logger import logger
 
@@ -111,6 +112,35 @@ def test_ytdlp_refuses_alternate_when_original_is_unavailable(monkeypatch, origi
     monkeypatch.setattr(logger, "info", messages.append)
     assert list(select_ytdlp_audio({"formats": [original, alternate]}, audio_quality=128)) == []
     assert len(messages) == 1 and "AUDIO-LOCK-UNVERIFIED" in messages[0]
+
+
+@pytest.mark.parametrize("original_track, alternate_track", [
+    ({"isOriginal": True, "language": "zh"}, {"language": "zh"}),
+    ({"displayName": "Chinese", "isOriginal": True}, {"displayName": "Chinese"}),
+])
+def test_original_proof_never_follows_language_or_display_name(original_track, alternate_track, monkeypatch):
+    codec = {"vcodec": "none", "acodec": "opus"}
+    original = codec | {"audioTrack": original_track, "signatureCipher": "opaque"}
+    alternate = codec | {"audioTrack": alternate_track, "url": "https://example.test/alternate"}
+    originals = original_audio_identities([original, alternate])
+    assert originals == {None}
+    assert catalog_audio_rank(alternate, originals) == 0
+    messages = []
+    monkeypatch.setattr(logger, "info", messages.append)
+    assert list(select_ytdlp_audio({"formats": [original, alternate]}, audio_quality=128)) == []
+    assert audio_lock_reason(alternate, [original, alternate]) is None
+    assert len(messages) == 2 and all("AUDIO-LOCK-UNVERIFIED" in message for message in messages)
+
+
+def test_original_proof_follows_an_explicit_shared_track_id():
+    codec = {"vcodec": "none", "acodec": "opus"}
+    original = codec | {"audioTrack": {"id": "ZH.Main", "isOriginal": True}, "signatureCipher": "opaque"}
+    direct = codec | {"audio_track": {"id": "zh.main"}, "url": "https://example.test/direct"}
+    other = codec | {"audioTrack": {"id": "zh.descriptive"}, "url": "https://example.test/other"}
+    assert original_audio_identities([original, direct]) == {"zh.main"}
+    assert catalog_audio_rank(direct, {"zh.main"}) == 1
+    assert list(select_ytdlp_audio({"formats": [original, direct, other]}, audio_quality=128)) == [direct]
+    assert audio_lock_reason(direct, [original, direct, other]) == "original_audio_locked"
 
 
 @pytest.mark.parametrize("marker, protocol", [

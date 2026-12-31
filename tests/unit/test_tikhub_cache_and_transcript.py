@@ -277,6 +277,54 @@ async def test_tikhub_refuses_unverified_alternate_when_original_is_unavailable(
     assert stack.fake.audio_requests == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original", [
+    {"itag": 251, "isOriginal": True, "signatureCipher": "opaque"},
+    {"audioQuality": "AUDIO_QUALITY_MEDIUM", "url": AUDIO_URL + "&acont=original"},
+    {"acodec": "opus", "isOriginal": True},
+    {"audioChannels": 2, "audio_track_type": "ORIGINAL", "original": True},
+])
+async def test_tikhub_catalog_keeps_originals_without_audio_markers(stack, original):
+    stack.fake.streams["adaptive_formats"] = [
+        original, {"itag": 140, "url": AUDIO_URL, "audioTrack": {"id": "en.main"}},
+    ]
+    downloader = stack.manager.downloaders[0]
+    with pytest.raises(TikHubError, match="No original audio URL available"):
+        await downloader._select_audio_url(TEST_VIDEO_ID)
+    assert stack.fake.params_for("get_video_streams_v2") == [{"video_id": TEST_VIDEO_ID}]
+    assert stack.fake.audio_requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manifest_url", [
+    "https://manifest.googlevideo.com/api/audio/media?id=audio.m3u8", "https://manifest.googlevideo.com/a.mpd",
+])
+async def test_tikhub_prefers_direct_encoding_of_manifest_original(stack, manifest_url):
+    stack.fake.streams["adaptive_formats"] = [
+        {"itag": 140, "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"", "audioTrack": {"id": "zh.main"},
+         "url": manifest_url, "protocol": "m3u8_native"},
+        {"itag": 140, "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"", "audioTrack": {"id": "zh.main"},
+         "url": AUDIO_URL, "audioIsDefault": True},
+        {"itag": 140, "url": AUDIO_URL + "&alternate=1", "audioTrack": {"id": "en.main"}},
+    ]
+    downloader = stack.manager.downloaders[0]
+    assert await downloader._select_audio_url(TEST_VIDEO_ID) == (AUDIO_URL, "m4a", "original_audio_locked")
+    assert stack.fake.audio_requests == []
+
+
+@pytest.mark.asyncio
+async def test_tikhub_refuses_manifest_only_original(stack):
+    stack.fake.streams["adaptive_formats"] = [
+        {"itag": 140, "mime_type": "audio/mp4", "audioTrack": {"id": "zh.main"}, "isOriginal": True,
+         "url": "https://manifest.googlevideo.com/api/audio/media?id=audio.m3u8", "protocol": "m3u8_native"},
+        {"itag": 140, "url": AUDIO_URL, "audioTrack": {"id": "en.main"}},
+    ]
+    downloader = stack.manager.downloaders[0]
+    with pytest.raises(TikHubError, match="No original audio URL available"):
+        await downloader._select_audio_url(TEST_VIDEO_ID)
+    assert stack.fake.audio_requests == []
+
+
 @pytest.fixture
 def loguru_messages():
     messages = []

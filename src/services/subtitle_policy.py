@@ -254,6 +254,16 @@ def original_audio_rank(stream: dict[str, Any]) -> int:
 
 
 AudioTrackIdentity = str | tuple[str | None, str | None]
+_AUDIO_METADATA_FIELDS = (
+    "audioQuality", "audio_quality", "audioChannels", "audio_channels", "audioSampleRate",
+    "audio_sample_rate", "audioTrackType", "audio_track_type",
+)
+
+
+def _explicit_audio_track_id(stream: dict[str, Any]) -> str | None:
+    """Only an explicit track id may carry original proof to another encoding of the same track."""
+    track_id = str(_audio_track(stream).get("id") or "").strip().lower()
+    return track_id or None
 
 
 def audio_track_identity(stream: dict[str, Any]) -> AudioTrackIdentity | None:
@@ -269,21 +279,22 @@ def audio_track_identity(stream: dict[str, Any]) -> AudioTrackIdentity | None:
     return (family, content) if family or content else None
 
 
-def original_audio_identities(streams: Iterable[dict[str, Any]]) -> set[AudioTrackIdentity | None]:
-    """None records an original of unknown identity; it must never match another stream."""
-    return {audio_track_identity(stream) for stream in streams if original_audio_rank(stream) > 0}
+def original_audio_identities(streams: Iterable[dict[str, Any]]) -> set[str | None]:
+    """None records an original without an explicit track id; it never matches another stream."""
+    return {_explicit_audio_track_id(stream) for stream in streams if original_audio_rank(stream) > 0}
 
 
-def catalog_audio_rank(stream: dict[str, Any], originals: set[AudioTrackIdentity | None]) -> int:
+def catalog_audio_rank(stream: dict[str, Any], originals: set[str | None]) -> int:
     rank = original_audio_rank(stream)
     if rank == 0 and originals:
-        identity = audio_track_identity(stream)
-        if identity is not None and identity in originals:
+        track_id = _explicit_audio_track_id(stream)
+        if track_id is not None and track_id in originals:
             return 1
     return rank
 
 
-def _is_direct_audio_format(fmt: dict[str, Any]) -> bool:
+def is_direct_audio_format(fmt: dict[str, Any]) -> bool:
+    """False for HLS/DASH manifests, which are text playlists rather than media bytes."""
     protocol = str(fmt.get("protocol") or "").lower()
     url = str(fmt.get("url") or "").lower()
     return not any(marker in protocol for marker in ("http_dash_segments", "m3u8")) and not any(
@@ -309,7 +320,7 @@ def _unlabeled_encoding_variant(stream: dict[str, Any]) -> tuple[int, bool, bool
             return None
         number = int(url_itag)
     is_drc = format_id.endswith("-drc") or "1" in tags.get("drc", ())
-    return number, is_drc, not _is_direct_audio_format(stream)
+    return number, is_drc, not is_direct_audio_format(stream)
 
 
 def _single_audio_track(selected: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
@@ -362,7 +373,7 @@ def select_ytdlp_audio(
         url = fmt.get("url")
         if rank < 0 or (originals and rank == 0) or not isinstance(url, str) or not url.strip():
             continue
-        direct = _is_direct_audio_format(fmt)
+        direct = is_direct_audio_format(fmt)
         abr = fmt.get("abr")
         budget, closeness = False, float("-inf")
         if isinstance(abr, (float, int)):
