@@ -77,6 +77,8 @@ class DownloaderResult:
     # 字幕存在性三态：True=确认有字幕，False=完整探测且字幕列表为空，None=未探测或探测/下载失败
     has_transcript: Optional[bool] = None
     subtitle_provenance: SubtitleProvenance | None = None
+    # None means the audio choice is not proven and must not be reused.
+    audio_decision_reason: Optional[str] = None
 
     # 部分成功支持
     partial_success: bool = False  # 是否是部分成功（请求多项但只成功部分）

@@ -23,7 +23,8 @@ from src.config import Settings
 from src.core.ytdlp_error_map import map_ytdlp_error
 from src.db.models import ErrorCode, VideoInfo
 from src.services.subtitle_policy import (
-    SubtitleProvenance, admit_subtitle, select_ytdlp_audio, ytdlp_audio_language, ytdlp_subtitle_tracks,
+    SubtitleProvenance, admit_subtitle, select_ytdlp_audio, ytdlp_audio_decision,
+    ytdlp_audio_language, ytdlp_subtitle_tracks,
 )
 from src.services.tikhub_service import TikHubService
 from src.utils.logger import logger
@@ -139,6 +140,7 @@ class DownloadResult:
     transcript_path: Optional[Path] = None
     has_transcript: Optional[bool] = None  # None: 探测或获取未成功
     subtitle_provenance: SubtitleProvenance | None = None
+    audio_decision_reason: str | None = None
 
 
 @dataclass
@@ -456,6 +458,9 @@ class YouTubeDownloader:
                 transcript_path=transcript_path,
                 has_transcript=has_transcript,
                 subtitle_provenance=provenance,
+                audio_decision_reason=ytdlp_audio_decision(
+                    audio_result.raw_info, audio_quality=self.settings.audio_quality,
+                ),
             )
 
         except DownloadCancelledError:

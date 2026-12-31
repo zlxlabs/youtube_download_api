@@ -2,6 +2,8 @@
 
 Without independent audio-language evidence, title_conflict_guard admits an
 English track only from an unambiguously English, non-mixed-script title.
+Description text is intentionally unread: a localized blurb must not override
+the title (a Chinese description does not make an English title Chinese).
 Set SUBTITLE_POLICY=manual_only to disable automatic captions entirely.
 """
 
@@ -44,6 +46,11 @@ def language_family(language: str | None) -> str | None:
 
 
 def infer_script_language(title: str) -> str | None:
+    """Infer a script family from the title alone.
+
+    Description is intentionally not an input. Localized descriptions are not
+    evidence of the original audio language.
+    """
     if re.fullmatch(r"youtube_[\w-]+", title):
         return None
     han = re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", title)
@@ -165,20 +172,76 @@ def ytdlp_audio_language(info: dict[str, Any]) -> str | None:
     return None
 
 
+def _audio_only_streams(formats: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        fmt for fmt in formats
+        if isinstance(fmt, dict) and fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "none")
+    ]
+
+
+def audio_lock_reason(
+    selected: dict[str, Any] | None, streams: Iterable[dict[str, Any]],
+) -> str | None:
+    """Reusable lock label, or None when the choice is not proven original audio.
+
+    ``original_audio_locked`` requires explicit evidence (``acont=original``,
+    a structured original mark, or ``language_preference >= 0``).
+    ``single_audio_stream`` is the only audio stream and it is not a dub.
+    Unverified multi-track audio returns None and must not be reused.
+    """
+    rows = list(streams)
+    if selected is None or original_audio_rank(selected) < 0:
+        return None
+    if original_audio_rank(selected) > 0:
+        return "original_audio_locked"
+    if len(rows) == 1:
+        return "single_audio_stream"
+    return None
+
+
+def ytdlp_audio_decision(
+    info: dict[str, Any], *, audio_quality: int | None = None,
+    selected: dict[str, Any] | None = None,
+) -> str | None:
+    """Classify the stream yt-dlp actually selected."""
+    formats = [fmt for fmt in info.get("formats") or [] if isinstance(fmt, dict)]
+    streams = _audio_only_streams(formats)
+    if selected is None:
+        chosen = list(select_ytdlp_audio({"formats": formats}, audio_quality=audio_quality))
+        selected = chosen[0] if chosen else None
+    return audio_lock_reason(selected, streams)
+
+
 def select_ytdlp_audio(
     context: dict[str, Any], *, audio_quality: int | None = None,
 ) -> Iterable[dict[str, Any]]:
-    """yt-dlp format callback; keep its quality ordering within the original track."""
+    """yt-dlp format callback.
+
+    Order is original rank, a direct URL, then language_preference. Bitrate
+    breaks that tie: the highest ``abr`` still within ``audio_quality``, then
+    m4a. A lower bitrate must not win only because it is later in the list.
+    """
     candidates = []
-    for fmt in reversed(context["formats"]):
+    for fmt in context["formats"]:
         if fmt.get("vcodec") != "none" or fmt.get("acodec") in (None, "none"):
             continue
         rank = original_audio_rank(fmt)
-        if rank >= 0:
-            direct = fmt.get("protocol") not in {"http_dash_segments", "m3u8", "m3u8_native"}
-            m4a = audio_quality is not None and fmt.get("ext") == "m4a"
-            abr = fmt.get("abr")
-            within_budget = m4a and isinstance(abr, (int, float)) and audio_quality is not None and abr <= audio_quality
-            candidates.append(((rank, direct, _audio_preference(fmt), within_budget, m4a), fmt))
+        if rank < 0:
+            continue
+        direct = fmt.get("protocol") not in {"http_dash_segments", "m3u8", "m3u8_native"}
+        abr = fmt.get("abr")
+        numeric = abr if isinstance(abr, (int, float)) else None
+        if numeric is None:
+            budget, closeness = 0, -1.0
+        elif audio_quality is None or numeric <= audio_quality:
+            budget, closeness = 1, float(numeric)
+        else:
+            budget, closeness = 0, -float(numeric)
+        # language_preference stays ahead of bitrate: it separates an original
+        # track from another non-dub at the same rank. Bitrate breaks ties.
+        candidates.append((
+            (rank, direct, _audio_preference(fmt), budget, closeness, fmt.get("ext") == "m4a"),
+            fmt,
+        ))
     if candidates:
         yield max(candidates, key=lambda item: item[0])[1]

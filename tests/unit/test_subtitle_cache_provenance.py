@@ -31,6 +31,9 @@ async def test_legacy_files_migration_is_incremental_and_idempotent(tmp_path):
             record = await db.get_file("old")
             assert record.language == "en" and record.upload_source == "auto"
             assert record.is_auto is record.audio_language is record.decision_reason is None
+            assert record.quality is None and record.is_superseded is False
+            schema = await db._fetchone("SELECT sql FROM sqlite_master WHERE type='table' AND name='files'")
+            assert schema is not None and "UNIQUE" not in (schema["sql"] or "").upper()
         finally:
             await db.disconnect()
 
@@ -76,6 +79,7 @@ async def test_new_task_cache_admission(test_db, test_settings, file_service, po
 @pytest.mark.parametrize(("source", "reason", "reuse"), [
     ("auto", None, False),
     ("auto", "original_audio_locked", True),
+    ("auto", "single_audio_stream", True),
     ("manual", None, True),
 ])
 @pytest.mark.asyncio
@@ -116,7 +120,8 @@ async def test_refresh_with_a_nonnull_unique_key_preserves_historical_content(te
     assert stored.id == refreshed.id and stored.format == "srt"
     assert (stored.language, stored.is_auto, stored.audio_language) == ("en", False, "en-US")
     assert (file_service.data_dir / stored.filepath).read_bytes() == b"replacement"
-    assert archived.id == legacy.id and archived.quality == f"superseded:{legacy.id}"
+    assert archived.id == legacy.id and archived.quality == "source" and archived.is_superseded
+    assert archived.filepath == legacy.filepath
     old_record, old_file = await file_service.get_file(legacy.id)
     assert old_record.filepath == legacy.filepath and old_record.format == "vtt"
     assert old_record.is_auto is old_record.audio_language is old_record.decision_reason is None

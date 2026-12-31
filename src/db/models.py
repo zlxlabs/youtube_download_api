@@ -267,6 +267,7 @@ class FileRecord:
     is_auto: Optional[bool] = None
     audio_language: Optional[str] = None
     decision_reason: Optional[str] = None
+    is_superseded: bool = False
 
     # Lifecycle
     created_at: Optional[datetime] = None

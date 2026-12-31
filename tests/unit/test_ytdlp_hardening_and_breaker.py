@@ -99,6 +99,36 @@ async def test_regular_ytdlp_download_sends_original_format_to_audio_consumer(tm
     assert downloaded == [original_url]
     assert result.audio_path.read_bytes() == original_url.encode()
     assert result.video_metadata.audio_language == "cmn"
+    assert result.audio_decision_reason == "original_audio_locked"
+
+
+@pytest.mark.asyncio
+async def test_regular_ytdlp_download_prefers_closest_original_bitrate(tmp_path, monkeypatch):
+    settings = _settings()
+    settings.dry_run = False
+    settings.audio_quality = 128
+    downloader = YtdlpDownloader(settings)
+    common = {"vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "protocol": "https"}
+    low = "https://example.test/audio-48?acont=original"
+    high = "https://example.test/audio-128?acont=original"
+    formats = [
+        {**common, "url": high, "format_id": "128", "abr": 128},
+        {**common, "url": low, "format_id": "48", "abr": 48},
+    ]
+    downloaded = []
+
+    def extract(ydl, url, download):
+        return ydl.process_ie_result({"id": "sample", "title": "Video", "formats": formats}, download=download)
+
+    def process_audio(ydl, info):
+        downloaded.append(info["url"])
+        Path(ydl.prepare_filename(info)).write_bytes(info["url"].encode())
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", extract)
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "process_info", process_audio)
+    result = await downloader.download_resources("https://example.test/video", "sample", tmp_path, True, False)
+    assert downloaded == [high]
+    assert result.audio_path.read_bytes() == high.encode()
 
 
 @pytest.mark.asyncio

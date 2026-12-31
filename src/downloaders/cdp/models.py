@@ -36,6 +36,7 @@ class ExtractedInfo:
     title: str = ""
     description: str = ""
     audio_language: str | None = None
+    audio_decision_reason: str | None = None
     raw_info: Optional[Dict[str, Any]] = None  # 原始 yt-dlp info（用于调试）
 
 

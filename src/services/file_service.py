@@ -164,7 +164,7 @@ class FileService:
 
         # Create database record with error handling
         try:
-            await self.db.create_file(file_record)
+            await self.db.create_file(file_record, supersede_unusable=True)
         except sqlite3.IntegrityError as e:
             target_path.unlink(missing_ok=True)
             if file_type != FileType.AUDIO:
@@ -207,6 +207,8 @@ class FileService:
                 upload_source, original_format, audio_language=audio_language, decision_reason=decision_reason,
             ), False
         except AssetAlreadyExistsError as error:
+            # A raced insert keeps the committed winner. Only a proven new file
+            # refuses to adopt an unusable row that refresh failed to archive.
             if decision_reason and not self.is_reusable_file(error.existing):
                 raise
             return error.existing, True
@@ -290,14 +292,14 @@ class FileService:
         return record
 
     def is_reusable_file(self, record: FileRecord) -> bool:
-        if record.quality == f"superseded:{record.id}":
+        if record.is_superseded:
             return False
         if record.upload_source == "manual":
             return True
+        if record.file_type == FileType.AUDIO:
+            return record.decision_reason in {"original_audio_locked", "single_audio_stream"}
         return record.decision_reason is not None and (
-            record.file_type != FileType.TRANSCRIPT
-            or self.settings.subtitle_policy != "manual_only"
-            or record.is_auto is False
+            self.settings.subtitle_policy != "manual_only" or record.is_auto is False
         )
 
     async def get_all_files_for_video(
@@ -323,7 +325,7 @@ class FileService:
         files = await self.db.get_files_by_video(video_id)
 
         for record in files:
-            if record.quality == f"superseded:{record.id}" or (for_reuse and not self.is_reusable_file(record)):
+            if record.is_superseded or (for_reuse and not self.is_reusable_file(record)):
                 continue
             file_path = self.data_dir / record.filepath
             if not file_path.exists():

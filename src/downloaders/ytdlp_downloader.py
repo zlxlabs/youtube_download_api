@@ -140,6 +140,7 @@ class YtdlpDownloader(BaseDownloader):
                     transcript_path=result.transcript_path,
                     has_transcript=result.has_transcript,
                     subtitle_provenance=result.subtitle_provenance,
+                    audio_decision_reason=result.audio_decision_reason,
                 )
 
             else:
@@ -238,6 +239,7 @@ class YtdlpDownloader(BaseDownloader):
                 transcript_path=transcript_path,
                 has_transcript=result.has_transcript,
                 subtitle_provenance=result.subtitle_provenance,
+                audio_decision_reason=result.audio_decision_reason,
             )
 
         except DownloadCancelledError:

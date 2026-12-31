@@ -1,8 +1,10 @@
 import pytest
 
 from src.config import Settings
+import inspect
+
 from src.services.subtitle_policy import (
-    SubtitleTrack, admit_subtitle, choose_subtitle, infer_script_language,
+    SubtitleTrack, admit_subtitle, audio_lock_reason, choose_subtitle, infer_script_language,
     language_family, select_ytdlp_audio, ytdlp_audio_language, ytdlp_subtitle_tracks,
 )
 from src.utils.logger import logger
@@ -65,6 +67,18 @@ def test_title_on_its_own_determines_script():
     assert infer_script_language("42") is None
 
 
+def test_english_title_is_not_overridden_by_a_localized_description():
+    """Description is intentionally unread so a localized blurb cannot relabel an English title."""
+    assert "description" not in inspect.signature(choose_subtitle).parameters
+    assert "description" not in inspect.signature(infer_script_language).parameters
+    selected = choose_subtitle(
+        [SubtitleTrack("zh-CN"), SubtitleTrack("en", is_auto=True)],
+        audio_language=None,
+        title="How the ocean works",
+    )
+    assert selected is not None and selected[1].language == "en"
+
+
 def test_translated_format_is_never_admitted_even_when_language_matches():
     info = {"subtitles": {"zh-Hans": [
         {"url": "https://example.test/?lang=en&tlang=zh-Hans", "ext": "json3"},
@@ -114,3 +128,29 @@ def test_direct_original_beats_higher_preference_manifest(protocol):
     direct = dict(audio, protocol="https", language_preference=5)
     manifest = dict(audio, protocol=protocol, language_preference=10)
     assert list(select_ytdlp_audio({"formats": [direct, manifest]})) == [direct]
+
+
+def test_same_original_direct_stream_prefers_highest_abr_within_target():
+    """48k must not beat 128k merely by being later in the format list."""
+    def stream(abr, ext="m4a"):
+        return {
+            "vcodec": "none", "acodec": "mp4a.40.2", "ext": ext, "protocol": "https", "abr": abr,
+            "url": f"https://example.test/{ext}-{abr}?acont=original",
+        }
+
+    low, high, over = stream(48), stream(128), stream(192)
+    assert list(select_ytdlp_audio({"formats": [high, low, over]}, audio_quality=128)) == [high]
+    assert list(select_ytdlp_audio({"formats": [low, high]}, audio_quality=128)) == [high]
+    webm = stream(128, ext="webm")
+    assert list(select_ytdlp_audio({"formats": [webm, high]}, audio_quality=128)) == [high]
+
+
+def test_audio_lock_reason_requires_evidence():
+    plain = {"vcodec": "none", "acodec": "mp4a.40.2", "url": "https://example.test/a"}
+    other = {**plain, "url": "https://example.test/b"}
+    original = {**plain, "url": "https://example.test/a?acont=original"}
+    preferred = {**plain, "language_preference": 0}
+    assert audio_lock_reason(original, [plain, original]) == "original_audio_locked"
+    assert audio_lock_reason(preferred, [plain, preferred]) == "original_audio_locked"
+    assert audio_lock_reason(plain, [plain]) == "single_audio_stream"
+    assert audio_lock_reason(plain, [plain, other]) is None

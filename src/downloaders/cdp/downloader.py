@@ -377,6 +377,7 @@ class CDPDownloader(BaseDownloader):
                     transcript_path=transcript_path,
                     has_transcript=has_transcript,
                     subtitle_provenance=provenance,
+                    audio_decision_reason=extracted_info.audio_decision_reason,
                 )
 
                 # 记录成功日志

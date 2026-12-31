@@ -7,11 +7,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import UploadFile
 
+from src.api.schemas import CreateTaskRequest
 from src.config import Settings
 from src.db.database import Database
 from src.db.models import FileType, VideoInfo
 from src.services.file_service import FileService
 from src.services.manual_upload_service import AudioAlreadyExistsError, ManualUploadError, ManualUploadService
+from src.services.task_service import TaskService
 from src.services.transcode_service import TranscodeError, TranscodeService
 
 
@@ -227,14 +229,47 @@ async def test_manual_upload_quality_audio_returns_409(tmp_path: Path):
     files = FileService(db, settings)
     source = tmp_path / "prior.m4a"
     source.write_bytes(b"prior")
-    await files.create_file_record("video000123", FileType.AUDIO, source, quality="128")
+    await files.create_file_record(
+        "video000123", FileType.AUDIO, source, quality="128", decision_reason="original_audio_locked",
+    )
     service = ManualUploadService(db, files, DummyTranscodeService(), MagicMock(), settings)
     upload = UploadFile(filename="next.mp4", file=io.BytesIO(b"new"))
     upload.size = 3
     with pytest.raises(AudioAlreadyExistsError):
         await service.handle_upload("https://www.youtube.com/watch?v=video000123", upload)
     rows = [row for row in await db.get_files_by_video("video000123") if row.file_type == FileType.AUDIO]
-    assert len(rows) == 1 and rows[0].quality == "128"
+    assert len(rows) == 1 and rows[0].quality == "128" and rows[0].is_superseded is False
+    await db.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_unproven_auto_audio_does_not_block_manual_replacement(tmp_path: Path):
+    settings = Settings(api_key="test", wecom_webhook_url="", data_dir=tmp_path,
+        manual_upload_enabled=True, manual_upload_allowed_video_formats=".mp4",
+        manual_upload_allowed_audio_formats=".m4a")
+    settings.ensure_directories()
+    db = Database(settings.db_path)
+    await db.connect()
+    files = FileService(db, settings)
+    source = tmp_path / "legacy.m4a"
+    source.write_bytes(b"legacy-audio")
+    legacy = await files.create_file_record("video000123", FileType.AUDIO, source, quality="128")
+    manager = MagicMock()
+    manager.get_metadata = AsyncMock(return_value={})
+    service = ManualUploadService(db, files, DummyTranscodeService(), manager, settings)
+    upload = UploadFile(filename="replacement.mp4", file=io.BytesIO(b"manual-audio"))
+    upload.size = len(b"manual-audio")
+    result = await service.handle_upload("https://www.youtube.com/watch?v=video000123", upload)
+    stored = await db.get_file(legacy.id)
+    assert stored is not None and stored.quality == "128" and stored.is_superseded
+    assert stored.filepath == legacy.filepath
+    assert (settings.data_dir / stored.filepath).read_bytes() == b"legacy-audio"
+    manual = result["audio_file"]
+    assert manual.id != legacy.id and manual.upload_source == "manual" and manual.is_superseded is False
+    response = await TaskService(db, settings, files).create_task(CreateTaskRequest(
+        video_url="https://www.youtube.com/watch?v=video000123", include_transcript=False,
+    ))
+    assert response.cache_hit and manual.id in response.files.audio.url
     await db.disconnect()
 
 

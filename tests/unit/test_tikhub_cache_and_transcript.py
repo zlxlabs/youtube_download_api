@@ -440,6 +440,7 @@ class TestTranscriptTristateThroughWorker:
         assert response["result"]["audio_fallback"] is False
 
     async def test_english_title_is_not_overridden_by_chinese_description(self, stack):
+        # Description is intentionally unread; a localized blurb must not relabel the title.
         stack.fake.title = "How the ocean works"
         stack.fake.description = "海洋科普中文介绍"
         stack.fake.directory = {"captions": [{"language_code": "a.zh"}, {"language_code": "a.en"}]}
@@ -494,11 +495,48 @@ class TestTranscriptTristateThroughWorker:
             historical = await reopened.get_task("old-audio-task")
             assert historical.audio_file_id == legacy.id
             record, path = await FileService(reopened, stack.settings).get_file(historical.audio_file_id)
-            assert record.quality == f"superseded:{legacy.id}" and record.filepath == legacy.filepath
+            assert record.quality == "128" and record.is_superseded and record.filepath == legacy.filepath
+            historical_response = (await TaskService(reopened, stack.settings, FileService(reopened, stack.settings)).get_task("old-audio-task")).model_dump(mode="json")
+            assert historical_response["files"]["audio"]["bitrate"] == 128
             assert path.read_bytes() == b"old dub"
             assert (await reopened.get_file_by_video(TEST_VIDEO_ID, FileType.AUDIO)).id == final.audio_file_id
         finally:
             await reopened.disconnect()
+
+    @pytest.mark.parametrize(("streams", "reason", "reuse"), [
+        (
+            {"adaptive_formats": [{
+                "itag": 140, "mime_type": "audio/mp4", "url": AUDIO_URL + "&acont=original",
+            }]},
+            "original_audio_locked", True,
+        ),
+        (
+            {"adaptive_formats": [{"itag": 140, "mime_type": "audio/mp4", "url": AUDIO_URL}]},
+            "single_audio_stream", True,
+        ),
+        (
+            {"adaptive_formats": [
+                {"itag": 140, "mime_type": "audio/mp4", "url": AUDIO_URL},
+                {"itag": 251, "mime_type": "audio/webm", "url": AUDIO_URL + "&alternate=1"},
+            ]},
+            None, False,
+        ),
+    ])
+    async def test_audio_decision_is_persisted_and_gates_reuse(self, stack, streams, reason, reuse):
+        stack.fake.streams = streams
+        stack.settings.precheck_enabled = False
+        worker = _make_worker(stack)
+        final = await _run_task(stack, worker, True, False, f"audio-{reason or 'unverified'}")
+        saved = await stack.db.get_file(final.audio_file_id)
+        assert saved is not None and saved.decision_reason == reason
+        cached = await worker.task_service.create_task(CreateTaskRequest(
+            video_url=TEST_VIDEO_URL, include_audio=True, include_transcript=False,
+        ))
+        assert cached.cache_hit is reuse
+        if reuse:
+            assert final.audio_file_id in cached.files.audio.url
+        else:
+            assert (await stack.db.get_task(cached.task_id)).audio_file_id is None
 
 
 @pytest.mark.asyncio

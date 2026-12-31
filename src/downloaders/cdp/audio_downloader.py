@@ -29,7 +29,9 @@ from src.downloaders.cdp.models import AudioInfo, ExtractedInfo
 from src.downloaders.cdp.range_chunk import merged_size_matches, write_range_chunk
 from src.downloaders.cdp.subtitle_fetcher import fetch_subtitle
 from src.downloaders.exceptions import DownloaderError
-from src.services.subtitle_policy import SubtitleTrack, select_ytdlp_audio, ytdlp_audio_language, ytdlp_subtitle_tracks
+from src.services.subtitle_policy import (
+    SubtitleTrack, select_ytdlp_audio, ytdlp_audio_decision, ytdlp_audio_language, ytdlp_subtitle_tracks,
+)
 from src.services.transcode_service import TranscodeService, TranscodeError
 from src.utils.helpers import sanitize_filename
 from src.utils.logger import logger
@@ -713,6 +715,9 @@ class AudioDownloader:
             title=title,
             description=info.get("description") or "",
             audio_language=ytdlp_audio_language(info),
+            audio_decision_reason=(
+                ytdlp_audio_decision(info, selected=info) if audio_info is not None else None
+            ),
             raw_info=info if self.settings.debug else None,
         )
 
