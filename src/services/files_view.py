@@ -25,6 +25,8 @@ def build_files_response(
             url=audio_url(audio_file),
             size=audio_file.size,
             format=audio_file.format,
+            audio_language=audio_file.audio_language,
+            decision_reason=audio_file.decision_reason,
             bitrate=(
                 int(audio_file.quality.strip())
                 if audio_file.quality and audio_file.quality.strip().isdecimal()
@@ -39,6 +41,9 @@ def build_files_response(
             size=transcript_file.size,
             format=transcript_file.format or default_transcript_format,
             language=transcript_file.language,
+            is_auto=transcript_file.is_auto,
+            audio_language=transcript_file.audio_language,
+            decision_reason=transcript_file.decision_reason,
         )
 
     return FilesResponse(audio=audio, transcript=transcript)

@@ -28,6 +28,7 @@ from src.db.models import (
     VideoInfo,
     VideoResource,
 )
+from src.services.subtitle_policy import language_family
 from src.utils.logger import logger
 
 
@@ -288,6 +289,12 @@ class Database:
                 )
                 logger.info("Migration: Added 'original_format' column to files table")
 
+            for name, column_type in (("is_auto", "INTEGER"), ("audio_language", "TEXT"),
+                                      ("decision_reason", "TEXT")):
+                if name not in column_names:
+                    await self.execute(f"ALTER TABLE files ADD COLUMN {name} {column_type}")
+                    logger.info(f"Migration: Added '{name}' column to files table")
+
             # Backfill manual uploads when original_format is present
             await self.execute(
                 """
@@ -401,11 +408,12 @@ class Database:
                     language TEXT,
                     upload_source TEXT DEFAULT 'auto',
                     original_format TEXT,
+                    is_auto INTEGER, audio_language TEXT, decision_reason TEXT,
+                    is_superseded INTEGER NOT NULL DEFAULT 0,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     last_accessed_at TIMESTAMP,
                     expires_at TIMESTAMP,
-                    FOREIGN KEY (video_id) REFERENCES video_resources(video_id),
-                    UNIQUE(video_id, file_type, quality, language)
+                    FOREIGN KEY (video_id) REFERENCES video_resources(video_id)
                 )
             """)
 
@@ -468,8 +476,7 @@ class Database:
             await self.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at)"
             )
-            from src.db.file_uniqueness_migration import migrate_audio_file_uniqueness
-            await migrate_audio_file_uniqueness(self, self.data_dir)
+            await self._migrate_files_activity()
 
     # ==================== Video Resource Operations ====================
 
@@ -530,36 +537,43 @@ class Database:
         has_native_transcript: Optional[bool] = None,
         *,
         manual_fields: Iterable[str] | None = None,
+        clear_has_native_transcript: bool = False,
     ) -> None:
         """Update metadata, preserving supplied fields once manual audio is published.
 
-        ``None`` means an automatic refresh; an empty iterable marks a manual
-        publication with no user-supplied fields (not a legacy manual upload).
+        ``None`` leaves ``has_native_transcript`` unchanged; ``clear_has_native_transcript``
+        writes NULL. An empty ``manual_fields`` marks a manual publication with no user fields.
         """
         updates = ["updated_at = ?"]
         params: list[Any] = [datetime.now(timezone.utc)]
-        if has_native_transcript is not None:
+        if clear_has_native_transcript:
+            updates.append("has_native_transcript = NULL")
+        elif has_native_transcript is not None:
             updates.append("has_native_transcript = ?")
             params.append(int(has_native_transcript))
 
         async with self.transaction():
             if video_info is not None:
                 data = video_info.to_dict()
+                if not language_family(video_info.audio_language):
+                    data["audio_language"] = None
                 if manual_fields is not None:
                     data[self.MANUAL_FIELDS_KEY] = sorted(self.MANUAL_METADATA_FIELDS.intersection(manual_fields))
                 else:
                     row = await self._fetchone(
                         """
-                        SELECT vr.video_info FROM video_resources vr
-                        WHERE vr.video_id = ? AND EXISTS (
+                        SELECT vr.video_info, EXISTS (
                             SELECT 1 FROM files WHERE video_id = vr.video_id
                             AND file_type = 'audio' AND upload_source = 'manual'
-                        )
+                        ) AS manual_audio FROM video_resources vr WHERE vr.video_id = ?
                         """,
                         (video_id,),
                     )
                     if row is not None:
                         previous = json.loads(row["video_info"]) if row["video_info"] else {}
+                        if data["audio_language"] is None and language_family(previous.get("audio_language")):
+                            data["audio_language"] = previous["audio_language"]
+                    if row is not None and row["manual_audio"]:
                         # Legacy manual uploads didn't record provenance for title/author.
                         fields = previous.get(self.MANUAL_FIELDS_KEY, ("title", "author"))
                         protected = sorted(
@@ -822,21 +836,108 @@ class Database:
 
     # ==================== File Operations ====================
 
-    async def create_file(self, file: FileRecord) -> None:
-        """
-        Create a new file record.
+    async def _migrate_files_activity(self) -> None:
+        """Keep historical quality/id/path and constrain only active rows."""
+        indexes = await self._fetchall("PRAGMA index_list(files)")
+        columns = {col["name"] for col in await self._fetchall("PRAGMA table_info(files)")}
+        rebuild = any(index["origin"] == "u" for index in indexes) or "is_superseded" not in columns
+        if rebuild:
+            await self._rebuild_files_table("is_superseded" in columns)
+        if rebuild or not any(index["name"] == "ux_files_active_audio" for index in indexes):
+            rows = await self._fetchall(
+                "SELECT * FROM files WHERE file_type = 'audio' AND is_superseded = 0 "
+                "ORDER BY video_id, created_at DESC, id DESC"
+            )
+            # Former winner stays. A missing archived copy is redirected to that keeper.
+            keepers: dict[str, tuple[tuple[bool, bool], str]] = {}
+            archived: list[tuple[str, str]] = []
+            for row in rows:
+                video_id = row["video_id"]
+                rank = (
+                    bool(self.data_dir and (self.data_dir / row["filepath"]).is_file()),
+                    row["upload_source"] == "manual",
+                )
+                keeper = keepers.get(video_id)
+                if keeper is None:
+                    keepers[video_id] = (rank, row["id"])
+                    continue
+                old_rank, old_id = keeper
+                archived_id = row["id"]
+                if rank > old_rank:
+                    keepers[video_id] = (rank, row["id"])
+                    archived_id = old_id
+                await self.execute("UPDATE files SET is_superseded = 1 WHERE id = ?", (archived_id,))
+                archived.append((archived_id, video_id))
+            if self.data_dir:
+                for archived_id, video_id in archived:
+                    keeper_id = keepers[video_id][1]
+                    archived_path = await self._fetchone("SELECT filepath FROM files WHERE id = ?", (archived_id,))
+                    keeper_path = await self._fetchone("SELECT filepath FROM files WHERE id = ?", (keeper_id,))
+                    assert archived_path is not None and keeper_path is not None
+                    archived_file = self.data_dir / archived_path["filepath"]
+                    if not archived_file.is_file() and (self.data_dir / keeper_path["filepath"]).is_file():
+                        await self.execute(
+                            "UPDATE tasks SET audio_file_id = ? WHERE audio_file_id = ?",
+                            (keeper_id, archived_id),
+                        )
+        for statement in (
+            "DROP INDEX IF EXISTS ux_files_video_audio",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_files_active_audio ON files(video_id) "
+            "WHERE file_type = 'audio' AND is_superseded = 0",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_files_active_identity "
+            "ON files(video_id, file_type, quality, language) WHERE is_superseded = 0",
+            "CREATE INDEX IF NOT EXISTS idx_files_video_id ON files(video_id)",
+            "CREATE INDEX IF NOT EXISTS idx_files_expires ON files(expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_files_last_accessed ON files(last_accessed_at)",
+        ):
+            await self.execute(statement)
 
-        Args:
-            file: File record to create.
-        """
+    async def _rebuild_files_table(self, has_activity_column: bool) -> None:
+        superseded = (
+            "CASE WHEN IFNULL(is_superseded, 0) != 0 OR quality = 'superseded:' || id THEN 1 ELSE 0 END"
+            if has_activity_column else "CASE WHEN quality = 'superseded:' || id THEN 1 ELSE 0 END"
+        )
+        await self.execute("""
+            CREATE TABLE files__next (
+                id TEXT PRIMARY KEY, video_id TEXT NOT NULL, file_type TEXT NOT NULL,
+                filename TEXT NOT NULL, filepath TEXT NOT NULL, size INTEGER, format TEXT, quality TEXT,
+                language TEXT, upload_source TEXT DEFAULT 'auto', original_format TEXT,
+                is_auto INTEGER, audio_language TEXT, decision_reason TEXT,
+                is_superseded INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, last_accessed_at TIMESTAMP, expires_at TIMESTAMP,
+                FOREIGN KEY (video_id) REFERENCES video_resources(video_id)
+            )
+        """)
+        await self.execute(f"""
+            INSERT INTO files__next (
+                id, video_id, file_type, filename, filepath, size, format, quality, language, upload_source,
+                original_format, is_auto, audio_language, decision_reason, is_superseded,
+                created_at, last_accessed_at, expires_at
+            ) SELECT id, video_id, file_type, filename, filepath, size, format, quality, language,
+                upload_source, original_format, is_auto, audio_language, decision_reason, {superseded},
+                created_at, last_accessed_at, expires_at FROM files
+        """)
+        await self.execute("DROP TABLE files")
+        await self.execute("ALTER TABLE files__next RENAME TO files")
+
+    async def create_file(self, file: FileRecord, *, manual_only: bool = False) -> None:
+        """Publish a new artifact without rewriting historical quality, id, or path."""
         async with self.transaction():
+            if file.file_type == FileType.TRANSCRIPT and file.upload_source == "auto" and file.decision_reason:
+                await self.execute(
+                    "UPDATE files SET is_superseded = 1 WHERE video_id = ? AND file_type = 'transcript' "
+                    "AND is_superseded = 0 AND quality IS ? "
+                    "AND COALESCE(NULLIF(upload_source, ''), 'auto') = 'auto' "
+                    "AND (decision_reason IS NULL OR (? AND is_auto IS NOT 0))",
+                    (file.video_id, file.quality, manual_only),
+                )
             await self.execute(
                 """
                 INSERT INTO files (
                     id, video_id, file_type, filename, filepath, size, format,
                     quality, language, upload_source, original_format,
-                    created_at, last_accessed_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, last_accessed_at, expires_at, is_auto, audio_language, decision_reason, is_superseded
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     file.id,
@@ -853,6 +954,10 @@ class Database:
                     file.created_at or datetime.now(timezone.utc),
                     file.last_accessed_at,
                     file.expires_at,
+                    file.is_auto,
+                    file.audio_language if language_family(file.audio_language) else None,
+                    file.decision_reason,
+                    file.is_superseded,
                 ),
             )
         logger.debug(f"File record created: {file.id} ({file.file_type.value})")
@@ -889,7 +994,7 @@ class Database:
         Returns:
             FileRecord or None if not found.
         """
-        sql = "SELECT * FROM files WHERE video_id = ? AND file_type = ?"
+        sql = "SELECT * FROM files WHERE video_id = ? AND file_type = ? AND is_superseded = 0"
         params: list[Any] = [video_id, file_type.value]
 
         if quality is not None:
@@ -901,7 +1006,7 @@ class Database:
             sql += " AND language = ?"
             params.append(language)
 
-        row = await self._fetchone(sql, tuple(params))
+        row = await self._fetchone(sql + " ORDER BY created_at DESC, id DESC LIMIT 1", tuple(params))
         return self._row_to_file(row) if row else None
 
     async def get_files_by_video(self, video_id: str) -> list[FileRecord]:
@@ -915,7 +1020,7 @@ class Database:
             List of file records.
         """
         rows = await self._fetchall(
-            "SELECT * FROM files WHERE video_id = ?", (video_id,)
+            "SELECT * FROM files WHERE video_id = ? ORDER BY created_at DESC, id DESC", (video_id,)
         )
         return [self._row_to_file(row) for row in rows]
 
@@ -1995,6 +2100,10 @@ class Database:
             language=row["language"],
             upload_source=upload_source,
             original_format=original_format,
+            is_auto=bool(row["is_auto"]) if row["is_auto"] is not None else None,
+            audio_language=row["audio_language"],
+            decision_reason=row["decision_reason"],
+            is_superseded=bool(row["is_superseded"]) if "is_superseded" in row_keys else False,
             created_at=row["created_at"],
             last_accessed_at=row["last_accessed_at"],
             expires_at=row["expires_at"],

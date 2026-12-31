@@ -7,7 +7,7 @@ Provides type-safe validation for all API endpoints.
 from datetime import datetime
 from typing import Any, Optional, Union
 
-from pydantic import BaseModel, Field, HttpUrl, field_validator
+from pydantic import BaseModel, Field, HttpUrl, SerializerFunctionWrapHandler, field_validator, model_serializer
 
 from src.db.models import CallbackStatus, ErrorCode, TaskPriority, TaskStatus
 from src.utils.helpers import extract_video_id
@@ -78,6 +78,14 @@ class VideoInfoResponse(BaseModel):
     upload_date: Optional[str] = None
     view_count: Optional[int] = None
     thumbnail: Optional[str] = None
+    audio_language: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self.audio_language is None:
+            data.pop("audio_language", None)
+        return data
 
 
 class FileInfoResponse(BaseModel):
@@ -90,6 +98,17 @@ class FileInfoResponse(BaseModel):
     language: Optional[str] = Field(
         None, description="Language code (for transcript files)"
     )
+    is_auto: Optional[bool] = None
+    audio_language: Optional[str] = None
+    decision_reason: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        for key in ("is_auto", "audio_language", "decision_reason"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class FilesResponse(BaseModel):

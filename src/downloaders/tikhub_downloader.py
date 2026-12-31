@@ -20,8 +20,11 @@ from src.db.models import ErrorCode
 from src.downloaders.base import BaseDownloader
 from src.downloaders.exceptions import DownloaderError, DownloaderNotAvailable
 from src.downloaders.models import DownloaderResult, DownloaderType, VideoMetadata
+from src.services.subtitle_policy import (
+    SubtitleProvenance, SubtitleTrack, admit_subtitle, is_automatic_track, is_translated_track, language_family,
+)
 from src.services.tikhub_service import (
-    CAPTIONS, SUBTITLE_PRIORITY, TikHubError, fetch_caption_content, request_web_v2,
+    CAPTIONS, TikHubError, fetch_caption_content, request_web_v2,
 )
 from src.utils.logger import logger
 
@@ -98,6 +101,8 @@ class TikHubDownloader(BaseDownloader):
         output_dir: Path,
         include_audio: bool = True,
         include_transcript: bool = True,
+        *,
+        audio_language: str | None = None,
     ) -> DownloaderResult:
         """
         下载视频音频和字幕。
@@ -126,6 +131,7 @@ class TikHubDownloader(BaseDownloader):
         try:
             video_data = await self._fetch_video_data(video_id, "metadata")
             video_metadata = self._parse_video_metadata(video_data, video_id)
+            video_metadata.audio_language = audio_language if language_family(audio_language) else None
 
             # 3. 下载音频（如果需要）
             audio_path = None
@@ -136,23 +142,22 @@ class TikHubDownloader(BaseDownloader):
             # 4. 下载字幕（如果需要）。探测或转换失败时保持 None（未确认），
             # 不得让 worker 将失败作为「确认无字幕」写入 SQLite。
             transcript_path = None
+            provenance = None
             has_transcript = None
+            transcript_rejected_by_policy = False
             transcript_error: Optional[str] = None
             transcript_error_code: Optional[str] = None
             partial_success = False
             if include_transcript:
                 try:
                     directory = await self._fetch_video_data(video_id, "transcript_list")
-                    language_code = self._select_subtitle(directory)
-                    if language_code is None:
+                    selection, transcript_rejected_by_policy = self._select_subtitle(directory, video_metadata)
+                    if selection is None:
                         has_transcript = False
-                        logger.info(
-                            "[tikhub] No subtitle track listed by upstream "
-                            "(transcript confirmed absent)"
-                        )
                     else:
+                        track, provenance = selection
                         transcript_path = await self._download_subtitle(
-                            language_code, output_dir, video_id
+                            track.lang, output_dir, video_id
                         )
                         has_transcript = True
                 except (TikHubError, httpx.HTTPError, OSError) as exc:
@@ -181,6 +186,8 @@ class TikHubDownloader(BaseDownloader):
                 audio_path=audio_path,
                 transcript_path=transcript_path,
                 has_transcript=has_transcript,
+                transcript_rejected_by_policy=transcript_rejected_by_policy,
+                subtitle_provenance=provenance if transcript_path else None,
                 partial_success=partial_success,
                 transcript_error=transcript_error,
                 transcript_error_code=transcript_error_code,
@@ -379,14 +386,35 @@ class TikHubDownloader(BaseDownloader):
                 return "invalid caption language_code"
         return None
 
-    def _select_subtitle(self, video_data: dict[str, Any]) -> Optional[str]:
-        """从已验证目录选中文、英文或首个可用语言。"""
-        languages = [entry["language_code"] for entry in video_data["captions"]]
-        for code in SUBTITLE_PRIORITY:
-            for lang in (code, f"a.{code}"):
-                if lang in languages:
-                    return lang
-        return languages[0] if languages else None
+    def _select_subtitle(
+        self, video_data: dict[str, Any], metadata: VideoMetadata,
+    ) -> tuple[tuple[SubtitleTrack, SubtitleProvenance] | None, bool]:
+        """Return the admitted track and whether a non-empty catalog was refused by policy."""
+        tracks = []
+        for entry in video_data["captions"]:
+            code = entry["language_code"]
+            url = entry.get("base_url") or entry.get("baseUrl") or entry.get("url") or ""
+            # Three-state origin: proven automatic, proven manual, or unknown. Unknown is
+            # not evidence of either, so it must not be stored as is_auto=True.
+            explicit_manual = (
+                entry.get("is_auto") is False or entry.get("isAuto") is False
+                or entry.get("is_auto_generated") is False
+                or str(entry.get("kind") or "").lower() == "manual"
+            )
+            if is_automatic_track(code, entry, url):
+                origin: bool | None = True
+            elif explicit_manual:
+                origin = False
+            else:
+                origin = None
+            tracks.append(SubtitleTrack(
+                code, url, is_auto=origin, is_translated=is_translated_track(entry, url),
+            ))
+        selection = admit_subtitle(
+            tracks, audio_language=metadata.audio_language, title=metadata.title or "",
+            policy=self.settings.subtitle_policy,
+        )
+        return selection, selection is None and bool(tracks)
 
     def _build_media_headers(self) -> dict[str, str]:
         """构建媒体下载请求头，模拟浏览器以提高稳定性。"""

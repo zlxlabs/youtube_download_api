@@ -6,13 +6,13 @@ import httpx
 import pytest
 
 from src.db.models import ErrorCode
-from src.downloaders.cdp.models import SubtitleInfo
 from src.downloaders.cdp.subtitle_fetcher import (
     convert_json3_to_srt,
     describe_exception,
     fetch_subtitle,
 )
 from src.downloaders.exceptions import DownloaderError
+from src.services.subtitle_policy import SubtitleTrack
 
 
 @pytest.mark.parametrize(
@@ -24,7 +24,7 @@ from src.downloaders.exceptions import DownloaderError
     ],
 )
 async def test_fetch_subtitle_preserves_exception_type(tmp_path, error, expected_detail):
-    subtitle = SubtitleInfo(lang="en", url="https://example.test/captions", ext="vtt")
+    subtitle = SubtitleTrack(lang="en", url="https://example.test/captions", ext="vtt")
     get = AsyncMock(side_effect=error)
     with patch.object(httpx.AsyncClient, "get", get), pytest.raises(DownloaderError) as exc:
         await fetch_subtitle(subtitle, "video", tmp_path / "cookies.txt", tmp_path)
@@ -38,7 +38,7 @@ async def test_fetch_subtitle_preserves_exception_type(tmp_path, error, expected
 
 async def test_fetch_subtitle_configures_connection_retries(tmp_path, monkeypatch):
     """生产故障在连接建立阶段，重试必须落在 transport 上而不是重打整个请求。"""
-    subtitle = SubtitleInfo(lang="en", url="https://example.test/captions", ext="vtt")
+    subtitle = SubtitleTrack(lang="en", url="https://example.test/captions", ext="vtt")
     real_transport = httpx.AsyncHTTPTransport
     transports = []
 

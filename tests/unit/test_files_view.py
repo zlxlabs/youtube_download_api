@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from src.api.schemas import VideoInfoResponse
 from src.db.models import FileRecord, FileType
 from src.services.files_view import build_files_response
 
@@ -97,3 +98,25 @@ def test_transcript_format_default_is_json_for_webhook_projection():
     assert result is not None
     assert result.transcript is not None
     assert result.transcript.format == "json"
+
+
+def test_legacy_json_keeps_only_original_keys_and_known_provenance_round_trips():
+    legacy = _file("legacy", FileType.TRANSCRIPT)
+    view = build_files_response(None, legacy, audio_url=_urls, transcript_url=_urls)
+    assert view.model_dump_json().encode() == (
+        b'{"audio":null,"transcript":{"url":"/api/v1/files/legacy.srt",'
+        b'"size":42,"format":"srt","bitrate":null,"language":"en"}}'
+    )
+    assert VideoInfoResponse().model_dump_json().encode() == (
+        b'{"title":null,"author":null,"channel_id":null,"duration":null,"description":null,'
+        b'"upload_date":null,"view_count":null,"thumbnail":null}'
+    )
+    assert "audio_language" in VideoInfoResponse.model_json_schema(mode="serialization")["properties"]
+    legacy.is_auto = False
+    legacy.audio_language = "en-US"
+    legacy.decision_reason = "audio_language_match"
+    known = build_files_response(None, legacy, audio_url=_urls, transcript_url=_urls)
+    serialized = known.model_dump(mode="json")["transcript"]
+    assert serialized["is_auto"] is False
+    assert serialized["audio_language"] == "en-US"
+    assert serialized["decision_reason"] == "audio_language_match"

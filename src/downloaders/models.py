@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from src.db.models import CONTENT_LEVEL_ERROR_CODES, ErrorCode
+from src.services.subtitle_policy import SubtitleProvenance
 
 
 class DownloaderType(str, Enum):
@@ -49,6 +50,7 @@ class VideoMetadata:
     thumbnail: Optional[str] = None
 
     # 元数据：标识数据来源
+    audio_language: Optional[str] = None
     source_downloader: Optional[str] = None
 
 
@@ -74,6 +76,10 @@ class DownloaderResult:
 
     # 字幕存在性三态：True=确认有字幕，False=完整探测且字幕列表为空，None=未探测或探测/下载失败
     has_transcript: Optional[bool] = None
+    # True only when a non-empty caption catalog was refused by the admission policy; the
+    # caller must keep has_native_transcript unknown instead of persisting False.
+    transcript_rejected_by_policy: bool = False
+    subtitle_provenance: SubtitleProvenance | None = None
 
     # 部分成功支持
     partial_success: bool = False  # 是否是部分成功（请求多项但只成功部分）

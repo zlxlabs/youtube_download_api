@@ -68,6 +68,8 @@ class YtdlpDownloader(BaseDownloader):
         output_dir: Path,
         include_audio: bool = True,
         include_transcript: bool = True,
+        *,
+        audio_language: str | None = None,
     ) -> DownloaderResult:
         """
         下载视频音频和字幕（支持部分成功）。
@@ -99,12 +101,12 @@ class YtdlpDownloader(BaseDownloader):
         # 对于纯音频或纯字幕任务，保持原有逻辑（不支持部分成功）
         if not (include_audio and include_transcript):
             return await self._download_simple(
-                video_url, video_id, output_dir, include_audio, include_transcript
+                video_url, video_id, output_dir, include_audio, audio_language
             )
 
         # 混合任务：分步处理，支持部分成功
         return await self._download_with_partial_success(
-            video_url, video_id, output_dir
+            video_url, video_id, output_dir, audio_language
         )
 
     async def _download_simple(
@@ -113,7 +115,7 @@ class YtdlpDownloader(BaseDownloader):
         video_id: str,
         output_dir: Path,
         include_audio: bool,
-        include_transcript: bool,
+        audio_language: str | None,
     ) -> DownloaderResult:
         """
         简单下载（纯音频或纯字幕，不支持部分成功）。
@@ -126,6 +128,7 @@ class YtdlpDownloader(BaseDownloader):
                 result = await self._downloader.download(
                     video_url=video_url,
                     output_dir=output_dir,
+                    audio_language=audio_language,
                 )
                 video_metadata = self._convert_video_info(result.video_info, video_id)
 
@@ -136,6 +139,8 @@ class YtdlpDownloader(BaseDownloader):
                     audio_path=result.audio_path,
                     transcript_path=result.transcript_path,
                     has_transcript=result.has_transcript,
+                    transcript_rejected_by_policy=result.transcript_rejected_by_policy,
+                    subtitle_provenance=result.subtitle_provenance,
                 )
 
             else:
@@ -143,6 +148,7 @@ class YtdlpDownloader(BaseDownloader):
                 transcript_result = await self._downloader.extract_transcript_only(
                     video_url=video_url,
                     output_dir=output_dir,
+                    audio_language=audio_language,
                 )
                 video_metadata = self._convert_video_info(
                     transcript_result.video_info, video_id
@@ -155,6 +161,8 @@ class YtdlpDownloader(BaseDownloader):
                     audio_path=None,
                     transcript_path=transcript_result.transcript_path,
                     has_transcript=transcript_result.has_transcript,
+                    transcript_rejected_by_policy=transcript_result.transcript_rejected_by_policy,
+                    subtitle_provenance=transcript_result.subtitle_provenance,
                 )
 
         except DownloadCancelledError:
@@ -203,7 +211,7 @@ class YtdlpDownloader(BaseDownloader):
             ) from e
 
     async def _download_with_partial_success(
-        self, video_url: str, video_id: str, output_dir: Path
+        self, video_url: str, video_id: str, output_dir: Path, audio_language: str | None,
     ) -> DownloaderResult:
         """
         混合任务下载（支持部分成功）。
@@ -215,6 +223,7 @@ class YtdlpDownloader(BaseDownloader):
             result = await self._downloader.download(
                 video_url=video_url,
                 output_dir=output_dir,
+                audio_language=audio_language,
             )
 
             # 成功：提取结果
@@ -230,6 +239,8 @@ class YtdlpDownloader(BaseDownloader):
                 audio_path=audio_path,
                 transcript_path=transcript_path,
                 has_transcript=result.has_transcript,
+                transcript_rejected_by_policy=result.transcript_rejected_by_policy,
+                subtitle_provenance=result.subtitle_provenance,
             )
 
         except DownloadCancelledError:
@@ -253,6 +264,7 @@ class YtdlpDownloader(BaseDownloader):
                 transcript_result = await self._downloader.extract_transcript_only(
                     video_url=video_url,
                     output_dir=output_dir,
+                    audio_language=audio_language,
                 )
 
                 # 字幕成功
@@ -283,6 +295,8 @@ class YtdlpDownloader(BaseDownloader):
                     audio_path=None,
                     transcript_path=transcript_path,
                     has_transcript=transcript_result.has_transcript,
+                    transcript_rejected_by_policy=transcript_result.transcript_rejected_by_policy,
+                    subtitle_provenance=transcript_result.subtitle_provenance,
                     audio_error=audio_error,
                     audio_error_code=audio_error_code,
                     failure_details={
@@ -444,6 +458,7 @@ class YtdlpDownloader(BaseDownloader):
                 "title": video_info.title,
                 "author": video_info.author,
                 "duration": video_info.duration,
+                "audio_language": video_info.audio_language,
                 "live_broadcast_content": video_info.live_broadcast_content,
             }
         except Exception as e:
@@ -481,6 +496,7 @@ class YtdlpDownloader(BaseDownloader):
         return VideoMetadata(
             video_id=video_id,
             title=video_info.title,
+            audio_language=video_info.audio_language,
             author=video_info.author,
             channel_id=video_info.channel_id,
             duration=video_info.duration,

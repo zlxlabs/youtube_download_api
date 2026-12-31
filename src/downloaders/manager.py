@@ -278,6 +278,7 @@ class DownloaderManager:
             upload_date=downloader_metadata.upload_date or base.upload_date,
             view_count=downloader_metadata.view_count or base.view_count,
             thumbnail=downloader_metadata.thumbnail or base.thumbnail,
+            audio_language=downloader_metadata.audio_language or base.audio_language,
             source_downloader=(
                 f"{downloader_metadata.source_downloader}+{base.source_downloader}"
                 if downloader_metadata.source_downloader and base.source_downloader
@@ -451,7 +452,9 @@ class DownloaderManager:
                     video_url, video_id, force_refresh=True
                 )
                 if refreshed:
-                    metadata_dict = refreshed
+                    metadata_dict = {**refreshed, "audio_language": (
+                        refreshed.get("audio_language") or metadata_dict.get("audio_language")
+                    )}
                     live_status = metadata_dict.get("live_broadcast_content")
 
             if live_status in ("upcoming", "live"):
@@ -475,6 +478,7 @@ class DownloaderManager:
                 upload_date=metadata_dict.get("upload_date"),
                 view_count=metadata_dict.get("view_count"),
                 thumbnail=metadata_dict.get("thumbnail"),
+                audio_language=metadata_dict.get("audio_language"),
                 source_downloader="metadata_priority",
             )
         else:
@@ -484,6 +488,7 @@ class DownloaderManager:
             )
             base_metadata = None
 
+        audio_language = base_metadata.audio_language if base_metadata else None
         for downloader in prioritized_downloaders:
             circuit_breaker = self.circuit_breakers.get(downloader.name)
 
@@ -503,6 +508,7 @@ class DownloaderManager:
                             output_dir,
                             include_audio,
                             include_transcript,
+                            audio_language,
                         ),
                         should_record_failure=downloader.should_trigger_circuit_breaker,
                     )
@@ -514,6 +520,7 @@ class DownloaderManager:
                         output_dir,
                         include_audio,
                         include_transcript,
+                        audio_language,
                     )
 
                 # 成功：记录统计
@@ -696,6 +703,7 @@ class DownloaderManager:
         output_dir: Path,
         include_audio: bool,
         include_transcript: bool,
+        audio_language: str | None = None,
     ) -> DownloaderResult:
         """
         使用指定下载器下载，带有重试和指数退避。
@@ -710,6 +718,10 @@ class DownloaderManager:
         """
         # 默认最大重试次数
         default_max_retries = 2
+        # Only the YouTube resource adapters consume pre-probe audio evidence.
+        context: dict[str, Any] = {}
+        if audio_language and isinstance(downloader, (CDPDownloader, TikHubDownloader, YtdlpDownloader)):
+            context["audio_language"] = audio_language
 
         for attempt in range(default_max_retries + 1):  # 0, 1, 2
             try:
@@ -719,6 +731,7 @@ class DownloaderManager:
                     output_dir=output_dir,
                     include_audio=include_audio,
                     include_transcript=include_transcript,
+                    **context,
                 )
 
                 if not result.audio_path and not result.transcript_path and not (
@@ -1129,6 +1142,7 @@ class DownloaderManager:
                 upload_date=metadata.get("upload_date"),
                 view_count=metadata.get("view_count"),
                 thumbnail=metadata.get("thumbnail"),
+                audio_language=metadata.get("audio_language"),
                 live_broadcast_content=metadata.get("live_broadcast_content"),
             )
 
