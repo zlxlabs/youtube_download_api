@@ -11,10 +11,10 @@ from src.config import Settings
 from src.core.ip_ban_models import IPBanLevel
 from src.core.worker import DownloadWorker
 from src.db.models import ErrorCode, Task, TaskPriority, TaskStatus
-from src.downloaders.cdp.models import SubtitleInfo
-from src.downloaders.cdp.subtitle_fetcher import fetch_subtitle, sort_subtitle_tracks
+from src.downloaders.cdp.subtitle_fetcher import fetch_subtitle
 from src.downloaders.exceptions import DownloaderError
 from src.downloaders.models import DownloaderResult, VideoMetadata
+from src.services.subtitle_policy import SubtitleTrack, choose_subtitle
 
 
 def _meta() -> VideoMetadata:
@@ -35,8 +35,8 @@ def _task(audio: bool, transcript: bool) -> Task:
     )
 
 
-def _sub(lang: str, url: str, auto: bool = True) -> SubtitleInfo:
-    return SubtitleInfo(lang=lang, url=url, ext="json3", is_auto=auto)
+def _sub(lang: str, url: str, auto: bool = True) -> SubtitleTrack:
+    return SubtitleTrack(lang=lang, url=url, ext="json3", is_auto=auto)
 
 
 def _httpx(status: int, content: bytes = b"") -> AsyncMock:
@@ -80,24 +80,27 @@ def test_downloader_result_default_has_transcript_is_none() -> None:
     assert result.has_transcript is None
 
 
-def test_missing_language_prefers_non_tlang_original_track() -> None:
+def test_missing_audio_language_does_not_admit_translated_track() -> None:
     tracks = [
         _sub("zh-Hans", "https://youtube.com/api/timedtext?lang=en&tlang=zh-Hans"),
         _sub("en", "https://youtube.com/api/timedtext?lang=en"),
         _sub("en-orig", "https://youtube.com/api/timedtext?lang=en-orig"),
     ]
-    sort_subtitle_tracks(tracks, original_language=None)
-    assert "tlang=" not in tracks[0].url
-    assert tracks[0].lang in {"en", "en-orig"}
+    track, evidence = choose_subtitle(tracks, title="An English interview")
+    assert track.url == "https://youtube.com/api/timedtext?lang=en"
+    assert evidence.language == "en"
+    assert choose_subtitle(tracks[:1], title="中文訪談") is None
 
 
-def test_original_language_ranks_orig_suffix_first() -> None:
+def test_known_audio_language_does_not_let_orig_suffix_override_manual() -> None:
     tracks = [
         _sub("zh-Hans", "https://youtube.com/api/timedtext?lang=en&tlang=zh-Hans"),
         _sub("en-orig", "https://youtube.com/api/timedtext?lang=en-orig"),
+        _sub("en", "https://youtube.com/api/timedtext?lang=en", auto=False),
     ]
-    sort_subtitle_tracks(tracks, original_language="en")
-    assert tracks[0].lang == "en-orig"
+    track, evidence = choose_subtitle(tracks, audio_language="en")
+    assert track == tracks[2]
+    assert evidence.is_auto is False
 
 
 @pytest.mark.asyncio
@@ -130,7 +133,7 @@ async def test_fetch_subtitle_empty_url_fails_without_ytdlp(tmp_path: Path) -> N
 
 @pytest.mark.asyncio
 async def test_fetch_subtitle_writes_video_id_lang_suffix(tmp_path: Path) -> None:
-    subtitle = SubtitleInfo(
+    subtitle = SubtitleTrack(
         lang="en", url="https://example.test/timedtext?lang=en", ext="vtt"
     )
     cookie_file = tmp_path / "cookies.txt"

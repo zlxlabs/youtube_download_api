@@ -23,6 +23,7 @@ from src.downloaders.models import DownloaderResult, VideoMetadata
 from src.services.callback_service import CallbackService
 from src.services.file_service import FileService
 from src.services.notify import NotificationService
+from src.services.subtitle_policy import SubtitleProvenance
 from src.services.task_service import TaskService
 
 
@@ -200,6 +201,9 @@ class TestResourceCaching:
             size=50,
             format="json",
             language="en",
+            is_auto=False,
+            audio_language="en",
+            decision_reason="audio_language_match",
             created_at=datetime.now(timezone.utc),
             last_accessed_at=datetime.now(timezone.utc),
             expires_at=datetime.now(timezone.utc),
@@ -440,6 +444,7 @@ class TestWorkerExecutionModes:
             audio_path=audio_file,
             transcript_path=transcript_file,
             has_transcript=True,
+            subtitle_provenance=SubtitleProvenance("en", False, "en", "audio_language_match"),
         ))
 
         task = Task(
@@ -520,6 +525,7 @@ class TestWorkerExecutionModes:
             audio_path=None,
             transcript_path=transcript_file,
             has_transcript=True,
+            subtitle_provenance=SubtitleProvenance("en", False, "en", "audio_language_match"),
         ))
 
         task = Task(
@@ -633,6 +639,7 @@ class TestWorkerExecutionModes:
             audio_path=None,
             transcript_path=transcript_file,
             has_transcript=True,
+            subtitle_provenance=SubtitleProvenance("en", False, "en", "audio_language_match"),
         ))
 
         task = Task(

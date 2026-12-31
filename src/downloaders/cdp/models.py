@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.services.subtitle_policy import SubtitleTrack
+
 
 @dataclass
 class AudioInfo:
@@ -22,16 +24,6 @@ class AudioInfo:
 
 
 @dataclass
-class SubtitleInfo:
-    """字幕信息。"""
-
-    lang: str  # 语言代码（如 zh-Hans, en）
-    url: str  # 字幕 URL
-    ext: str  # 格式（json3, vtt, srt）
-    is_auto: bool = False  # 是否为自动生成字幕
-
-
-@dataclass
 class ExtractedInfo:
     """
     yt-dlp 提取的完整信息。
@@ -40,8 +32,9 @@ class ExtractedInfo:
     """
 
     audio_info: Optional[AudioInfo]  # 音频信息（仅字幕模式时为 None）
-    subtitles: List[SubtitleInfo] = field(default_factory=list)  # 可用字幕列表
-    title: str = ""  # 视频标题
+    subtitles: List[SubtitleTrack] = field(default_factory=list)
+    title: str = ""
+    audio_language: str | None = None
     raw_info: Optional[Dict[str, Any]] = None  # 原始 yt-dlp info（用于调试）
 
 

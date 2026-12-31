@@ -20,6 +20,7 @@ from src.downloaders.exceptions import AllDownloadersFailed, DownloaderError, Do
 from src.downloaders.manager import DownloaderManager
 from src.downloaders.models import DownloaderResult, VideoMetadata
 from src.services.callback_service import CallbackService
+from src.services.subtitle_policy import SubtitleProvenance
 from src.services.task_service import TaskService
 
 
@@ -57,7 +58,8 @@ def candidate(name, error=None):
             if path:
                 path.write_bytes(b'fixture')
         return DownloaderResult(
-            True, name, VideoMetadata(VIDEO), audio, transcript, bool(transcript)
+            True, name, VideoMetadata(VIDEO), audio, transcript, bool(transcript),
+            subtitle_provenance=SubtitleProvenance('en', False, 'en', 'audio_language_match') if transcript else None,
         )
 
     downloader = Mock(
@@ -111,7 +113,7 @@ async def test_committed_delivery_is_the_webhook_and_polling_result(stack, webho
     source.write_bytes(b'fixture')
     cached = None
     if mode in {'reused', 'complete_reused'}:
-        cached = await worker.file_service.create_file_record(VIDEO, FileType.TRANSCRIPT, source)
+        cached = await worker.file_service.create_file_record(VIDEO, FileType.TRANSCRIPT, source, upload_source='manual')
     info = VideoInfo(title='Fixture')
 
     async def run_audio(**kwargs):
@@ -129,7 +131,7 @@ async def test_committed_delivery_is_the_webhook_and_polling_result(stack, webho
 
     ytdlp._downloader._do_download = audio_download
     ytdlp._downloader._extract_info_only = Mock(return_value=_InfoExtractionResult(
-        info, VIDEO, raw_tracks() if mode != 'empty' else {}, mode != 'empty',
+        info, VIDEO, raw_tracks() if mode != 'empty' else {},
     ))
     if mode == 'both_403':
         ytdlp._downloader.extract_transcript_only = AsyncMock(side_effect=DownloadError(
@@ -172,6 +174,11 @@ async def test_committed_delivery_is_the_webhook_and_polling_result(stack, webho
         assert saved.reused_transcript is (cached is not None)
         if cached:
             assert saved.transcript_file_id == cached.id
+        else:
+            transcript = polled['files']['transcript']
+            assert transcript['language'] == 'en' and transcript['is_auto'] is True
+            assert transcript['audio_language'] == 'en'
+            assert transcript['decision_reason'] == 'audio_language_match'
         details = json.loads(saved.failure_details) if saved.failure_details else None
         assert details == ({
             'audio': {'success': False, 'error': {
@@ -200,7 +207,10 @@ async def test_committed_delivery_is_the_webhook_and_polling_result(stack, webho
 
 
 def raw_tracks():
-    return {'automatic_captions': {'en': [{'url': 'https://example.invalid/en?lang=en', 'ext': 'vtt'}]}}
+    return {
+        'formats': [{'acodec': 'opus', 'language': 'en', 'language_preference': 0}],
+        'automatic_captions': {'en': [{'url': 'https://example.invalid/en?lang=en', 'ext': 'vtt'}]},
+    }
 
 
 async def write_caption(video_id, language_code, output_path):
@@ -235,11 +245,43 @@ async def test_ytdlp_transcript_tristate_through_worker(stack, webhook, expected
         details = json.loads(saved.failure_details)
         assert details['transcript']['error']['code'] == ('NO_TRANSCRIPT' if expected is False else 'DOWNLOAD_FAILED')
     if expected is None:
-        core._extract_info_only = Mock(return_value=_InfoExtractionResult(info, VIDEO, tracks, True))
+        core._extract_info_only = Mock(return_value=_InfoExtractionResult(info, VIDEO, tracks))
         with pytest.raises(AllDownloadersFailed) as exc:
             await worker.downloader_manager.download_with_fallback(URL, VIDEO, worker.settings.data_dir, False, True)
         assert exc.value.attempts[0].operation == 'transcript'
         assert exc.value.attempts[0].http_status_code is None
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_rejects_dub_and_retranslation_then_worker_delivers_audio(stack, webhook):
+    worker, ytdlp = stack
+    info = VideoInfo(title='普通话访谈')
+    tracks = {
+        'title': info.title, 'language': 'en',
+        'formats': [{'language': 'en', 'language_preference': -1, 'acodec': 'opus'}],
+        'automatic_captions': {
+            'en-orig': [{'url': 'https://example.invalid/captions?lang=en'}],
+            'zh-Hans': [{'url': 'https://example.invalid/captions?lang=en&tlang=zh-Hans'}],
+        },
+    }
+    core = ytdlp._downloader
+    core._extract_info_only = Mock(return_value=_InfoExtractionResult(info, VIDEO, tracks))
+
+    def download_audio(url, directory, progress):
+        path = directory / 'test.m4a'
+        path.write_bytes(b'fixture')
+        return _AudioDownloadResult(info, path, VIDEO, tracks)
+
+    core._do_download = download_audio
+    core._tikhub_service.fetch_subtitle = AsyncMock(side_effect=AssertionError('inadmissible subtitle was requested'))
+    saved = await run_task(worker, audio=False, transcript=True)
+    assert saved.status == TaskStatus.COMPLETED
+    assert saved.audio_file_id and saved.transcript_file_id is None
+    core._tikhub_service.fetch_subtitle.assert_not_awaited()
+    response = (await worker.task_service.get_task(saved.id)).model_dump(mode='json')
+    assert response['result']['audio_fallback'] is True
+    assert response['result']['has_transcript'] is False
+    assert response['video_info'].get('audio_language') is None
 
 
 @pytest.mark.asyncio
@@ -290,7 +332,7 @@ async def test_structured_ban_signal(stack, webhook, tmp_path, name, status, sto
         if not transcript:
             source = tmp_path / 'test.en.srt'
             source.write_bytes(b'fixture')
-            await worker.file_service.create_file_record(VIDEO, FileType.TRANSCRIPT, source)
+            await worker.file_service.create_file_record(VIDEO, FileType.TRANSCRIPT, source, upload_source='manual')
         await worker._handle_download_error(task, exc.value)
     assert worker.ip_ban_breaker.get_current_level() == level
     notify = worker.notify_service.send_ip_ban_notification
@@ -367,7 +409,7 @@ async def test_transcript_fallback_exception_commits_original_failure(stack, web
     # Avoid the provider's local retry; drive the real Worker with its task retry already exhausted.
     monkeypatch.setattr(ytdlp, 'should_retry', lambda error: False)
     ytdlp._downloader._extract_info_only = Mock(return_value=_InfoExtractionResult(
-        VideoInfo(title='Fixture'), VIDEO, raw_tracks(), True,
+        VideoInfo(title='Fixture'), VIDEO, raw_tracks(),
     ))
     ytdlp._downloader._tikhub_service.fetch_subtitle = AsyncMock(side_effect=write_caption)
     fault = AsyncMock(side_effect=OSError(PRIVATE_DETAIL))
@@ -407,6 +449,7 @@ async def test_third_party_rate_limit_message_is_neutral(stack, webhook):
         transcript.write_bytes(b'fixture')
         return DownloaderResult(
             True, 'tikhub', VideoMetadata(VIDEO), None, transcript, True,
+            subtitle_provenance=SubtitleProvenance('en', False, 'en', 'audio_language_match'),
             partial_success=True,
             audio_error_code=ErrorCode.RATE_LIMITED.value,
             failure_details={'audio': {
@@ -447,7 +490,7 @@ async def test_audio_retry_precedes_subtitle_fallback(stack, webhook, tmp_path, 
     source = tmp_path / 'test.en.srt'
     source.write_bytes(b'fixture')
     if mode in {'retry', 'exhausted'}:
-        cached = await worker.file_service.create_file_record(VIDEO, FileType.TRANSCRIPT, source)
+        cached = await worker.file_service.create_file_record(VIDEO, FileType.TRANSCRIPT, source, upload_source='manual')
         monkeypatch.setitem(RETRY_CONFIG, error.error_code, {'max_retries': 1, 'backoff': [0], 'jitter': 0})
         saved = await run_task(worker, transcript=False, retries=int(mode == 'exhausted'))
         if mode == 'retry':
@@ -464,7 +507,7 @@ async def test_audio_retry_precedes_subtitle_fallback(stack, webhook, tmp_path, 
             assert json.loads(webhook.get_nowait())['result']['partial_success'] is True
     else:
         ytdlp._downloader._extract_info_only = Mock(return_value=_InfoExtractionResult(
-            VideoInfo(title='Fixture'), VIDEO, raw_tracks(), True,
+            VideoInfo(title='Fixture'), VIDEO, raw_tracks(),
         ))
         ytdlp._downloader._tikhub_service.fetch_subtitle = AsyncMock(side_effect=write_caption)
         await worker.ip_ban_breaker.trigger_full_ban()

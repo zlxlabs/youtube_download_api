@@ -109,6 +109,8 @@ class TestFetchMetadataSuccess:
                             "publishedAt": "2026-01-01T00:00:00Z",
                             "thumbnails": {"high": {"url": "http://x/thumb.jpg"}},
                             "liveBroadcastContent": "live",
+                            "defaultAudioLanguage": "fr-CA",
+                            "defaultLanguage": "en",
                         },
                         "contentDetails": {"duration": "PT1M40S"},
                         "statistics": {"viewCount": "100"},
@@ -123,6 +125,7 @@ class TestFetchMetadataSuccess:
 
         assert result is not None
         assert result["live_broadcast_content"] == "live"
+        assert result["audio_language"] == "fr-CA"
         assert result["duration"] == 100
         assert result["title"] == "T"
 

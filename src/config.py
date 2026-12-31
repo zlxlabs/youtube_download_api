@@ -61,6 +61,8 @@ class Settings(BaseSettings):
         default=1, ge=1, le=5, description="Number of concurrent downloads (reserved, not yet implemented)"
     )
 
+    subtitle_policy: Literal["original_only", "manual_only"] = "original_only"
+
     # ============ Task Interval Configuration ============
     # 字幕任务间隔（轻量级，低风控）
     transcript_interval_min: int = Field(

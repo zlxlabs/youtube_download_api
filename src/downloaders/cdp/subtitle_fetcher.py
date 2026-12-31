@@ -2,17 +2,14 @@
 
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 import httpx
 
 from src.db.models import ErrorCode
-from src.downloaders.cdp.models import SubtitleInfo
+from src.services.subtitle_policy import SubtitleTrack
 from src.downloaders.exceptions import DownloaderError
 from src.utils.logger import logger
-
-SUBTITLE_PRIORITY = ["zh-Hans", "zh-Hant", "zh", "en"]
-
 
 def describe_exception(error: Exception) -> str:
     """保留异常类型；消息非空时追加消息，并沿 cause 链展开底层原因。
@@ -81,49 +78,6 @@ def convert_json3_to_srt(json3_path: Path) -> Optional[Path]:
         return None
 
 
-def sort_subtitle_tracks(
-    subtitles: List[SubtitleInfo],
-    original_language: Optional[str] = None,
-) -> List[SubtitleInfo]:
-    """
-    按优先级原地排序字幕轨。
-
-    info.language 缺失时，把带 tlang= 的机翻轨排到原语言轨之后，避免优先打翻译接口触发 429。
-    """
-    orig_lang_base = (
-        original_language.split("-")[0].lower() if original_language else None
-    )
-
-    def priority_key(s: SubtitleInfo) -> tuple:
-        is_orig_suffix = s.lang.endswith("-orig")
-        lang_base = s.lang.replace("-orig", "").split("-")[0].lower()
-        matches_original = 1 if orig_lang_base and lang_base == orig_lang_base else 0
-        orig_priority = 0
-        if matches_original:
-            orig_priority = 2 if is_orig_suffix else 1
-
-        lang_without_orig = s.lang.replace("-orig", "")
-        try:
-            lang_priority = float(SUBTITLE_PRIORITY.index(lang_without_orig))
-        except ValueError:
-            lang_priority = float(len(SUBTITLE_PRIORITY))
-            for i, prio_lang in enumerate(SUBTITLE_PRIORITY):
-                if lang_without_orig.startswith(prio_lang):
-                    lang_priority = i + 0.5
-                    break
-
-        auto_priority = 1 if s.is_auto else 0
-        tlang_penalty = (
-            0
-            if orig_lang_base
-            else (1 if "tlang=" in (s.url or "") else 0)
-        )
-        return (-orig_priority, tlang_penalty, lang_priority, auto_priority)
-
-    subtitles.sort(key=priority_key)
-    return subtitles
-
-
 def _load_cookie_jar(cookie_file: Path) -> MozillaCookieJar:
     jar = MozillaCookieJar()
     if cookie_file.exists():
@@ -133,7 +87,7 @@ def _load_cookie_jar(cookie_file: Path) -> MozillaCookieJar:
 
 
 async def fetch_subtitle(
-    subtitle: SubtitleInfo,
+    subtitle: SubtitleTrack,
     video_id: str,
     cookie_file: Path,
     output_dir: Path,

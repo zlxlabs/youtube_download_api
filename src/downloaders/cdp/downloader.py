@@ -44,6 +44,7 @@ from src.downloaders.cdp.models import CDPInstanceHealth
 from src.downloaders.cdp.subtitle_fetcher import describe_exception
 from src.downloaders.exceptions import DownloaderError
 from src.downloaders.models import DownloaderResult, DownloaderType, VideoMetadata
+from src.services.subtitle_policy import admit_subtitle
 from src.utils.logger import logger
 
 
@@ -229,6 +230,8 @@ class CDPDownloader(BaseDownloader):
         output_dir: Path,
         include_audio: bool = True,
         include_transcript: bool = True,
+        *,
+        audio_language: str | None = None,
     ) -> DownloaderResult:
         """
         下载资源（音频和/或字幕）。
@@ -337,9 +340,15 @@ class CDPDownloader(BaseDownloader):
 
                 # 10. 下载字幕（如果需要）。失败上抛，不把 429 压成 has_transcript=False。
                 transcript_path = None
+                provenance = None
+                audio_language = extracted_info.audio_language or audio_language
                 has_transcript = False if include_transcript else None
-                if include_transcript and extracted_info.subtitles:
-                    best_subtitle = extracted_info.subtitles[0]
+                selection = admit_subtitle(
+                    extracted_info.subtitles, audio_language=audio_language,
+                    title=extracted_info.title, policy=self.settings.subtitle_policy,
+                ) if include_transcript else None
+                if selection is not None:
+                    best_subtitle, provenance = selection
                     transcript_path = await self._audio_downloader.download_subtitle(
                         subtitle=best_subtitle,
                         video_id=video_id,
@@ -351,13 +360,11 @@ class CDPDownloader(BaseDownloader):
                         f"[cdp] Subtitle downloaded: {transcript_path.name} "
                         f"(lang={best_subtitle.lang}, auto={best_subtitle.is_auto})"
                     )
-                elif include_transcript:
-                    logger.info(f"[cdp] No subtitles available for {video_id}")
-
                 # 11. 构造成功结果
                 metadata = VideoMetadata(
                     video_id=video_id,
                     title=extracted_info.title,
+                    audio_language=audio_language,
                     source_downloader=self.name,
                 )
 
@@ -368,6 +375,7 @@ class CDPDownloader(BaseDownloader):
                     audio_path=audio_path,
                     transcript_path=transcript_path,
                     has_transcript=has_transcript,
+                    subtitle_provenance=provenance,
                 )
 
                 # 记录成功日志

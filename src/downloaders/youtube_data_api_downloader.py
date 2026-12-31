@@ -19,6 +19,7 @@ from src.db.models import ErrorCode
 from src.downloaders.base import BaseDownloader
 from src.downloaders.exceptions import DownloaderError
 from src.downloaders.models import DownloaderResult, DownloaderType, VideoMetadata
+from src.services.subtitle_policy import language_family
 from src.utils.logger import logger
 
 
@@ -232,12 +233,14 @@ class YoutubeDataApiDownloader(BaseDownloader):
             )
 
             # 构建元数据
+            audio_language = snippet.get("defaultAudioLanguage")
             metadata = {
                 "title": snippet.get("title"),
                 "author": snippet.get("channelTitle"),
                 "channel_id": snippet.get("channelId"),
                 "duration": duration,
                 "description": snippet.get("description"),
+                "audio_language": audio_language if language_family(audio_language) else None,
                 "upload_date": upload_date,
                 "view_count": int(statistics.get("viewCount", 0)) or None,
                 "thumbnail": thumbnail,
